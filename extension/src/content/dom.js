@@ -85,23 +85,39 @@
     return nth < 0 ? '' : `t:${title}#${nth}`;
   }
 
-  // Rows grouped by title, kept while the same rows are listed and only until the current task ends:
-  // a loop over all rows would otherwise read every title once for every row.
+  // Rows grouped by title, kept only until the current task ends and only while the page does not change: a loop over
+  // all rows would otherwise list every row and read every title once for every row.
   let index = null;
   const later = g.queueMicrotask ? (fn) => g.queueMicrotask(fn) : (fn) => Promise.resolve().then(fn);
+  const WATCHED = {
+    childList: true, characterData: true, subtree: true,
+    attributes: true, attributeFilter: ['href', 'class', 'id', 'role', 'draggable', 'aria-label', 'data-testid', 'data-reorder-item']
+  };
+  const ownNode = (node) => node.nodeType === 1 && !!node.closest('[data-abcm-wrap], [data-abcm-root]');
+  /** A change the extension made itself: a checkbox was added or removed, or one of its parts changed. */
+  const ownChange = (record) => ownNode(record.target)
+    || (record.type === 'childList' && [...record.addedNodes, ...record.removedNodes].every((node) => node.nodeType === 1 && node.matches('[data-abcm-wrap], [data-abcm-root]')));
+
+  function dropIndex() {
+    index?.watcher.disconnect();
+    index = null;
+  }
+
   function titleIndex() {
-    const rows = getAllConversations();
-    if (index && index.rows.length === rows.length && index.rows.every((row, i) => row === rows[i])) return index.byTitle;
+    if (index && index.path === g.location.pathname && index.watcher.takeRecords().every(ownChange)) return index.byTitle;
+    dropIndex();
     const byTitle = new Map();
-    for (const row of rows) {
+    for (const row of getAllConversations()) {
       const title = titleOf(row);
       if (!title) continue;
       if (!byTitle.has(title)) byTitle.set(title, []);
       byTitle.get(title).push(row);
     }
-    const built = { rows, byTitle };
+    if (typeof g.MutationObserver !== 'function') return byTitle;
+    const built = { byTitle, path: g.location.pathname, watcher: new g.MutationObserver(() => {}) };
+    built.watcher.observe(g.document, WATCHED);
     index = built;
-    later(() => { if (index === built) index = null; });
+    later(() => { if (index === built) dropIndex(); });
     return byTitle;
   }
 
@@ -127,6 +143,20 @@
     if (site()?.idFromTitle) return anchor ? titleKey(anchor) : '';
     if (anchor && isLinkless(anchor)) return linklessId(anchor);
     return idFromHref(anchor?.getAttribute?.('href') || anchor?.href || '');
+  }
+
+  /**
+   * Whether a row element shows this chat now. A site can reuse the element of one row for another chat, so an
+   * element that is still on the page is not proof. A row with no link is compared by its title.
+   */
+  function showsChat(anchor, record) {
+    const id = String(record?.id || '');
+    if (!anchor || !id) return !!anchor;
+    if (site()?.idFromTitle || isLinkless(anchor)) {
+      const title = id.startsWith('t:') ? id.slice(2, id.lastIndexOf('#')) : record.title;
+      if (title && titleOf(anchor) === title) return true;
+    }
+    return idFromElement(anchor) === id;
   }
 
   /** The text of a node without screen-reader-only and tooltip parts (a status or environment label is not the title). */
@@ -169,14 +199,22 @@
    * sibling of the link, not a child). The walk is short and never leaves the list, so a control
    * found inside the row can only belong to this chat.
    */
+  /** Whether a box holds more chats than this one. The first match answers for every row but the first of a list. */
+  function holdsOthers(box, anchor, selector) {
+    const first = box.querySelector(selector);
+    if (first && first !== anchor && anchor.matches(selector)) return true;
+    return box.querySelectorAll(selector).length > 1;
+  }
+
   function rowOf(anchor) {
     const current = site();
     if (!anchor) return null;
+    if (current?.rowIsLink) return anchor;
     let row = anchor;
     for (let i = 0; i < 4; i += 1) {
       const parent = row.parentElement;
       if (!parent || parent.matches('nav, aside, ul, ol, main, body, [role="list"], [role="navigation"]')) break;
-      if (current && parent.querySelectorAll(current.conversation).length > 1) break;
+      if (current && holdsOthers(parent, anchor, current.conversation)) break;
       row = parent;
     }
     return row;
@@ -186,5 +224,5 @@
     try { el.dispatchEvent(new MouseEvent('mouseover', { view: g.window, bubbles: true, cancelable: true })); } catch (_) { /* detached */ }
   }
 
-  ABCM.define('dom', { isVisible, getHistoryRoot, getAllConversations, idFromHref, idFromElement, isLinkless, anchorOf, titleOf, urlOf, rowOf, dispatchHover });
+  ABCM.define('dom', { isVisible, getHistoryRoot, getAllConversations, idFromHref, idFromElement, isLinkless, showsChat, anchorOf, titleOf, urlOf, rowOf, dispatchHover });
 })(globalThis);

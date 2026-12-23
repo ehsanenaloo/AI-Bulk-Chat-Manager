@@ -33,6 +33,7 @@
 
   function reconcile() {
     if (!auto.enabled || ABCM.state.status === 'running') return { skipped: true };
+    if (ABCM.loader?.isRunning()) { auto.dirty = true; return { skipped: true }; } // the loader adds the boxes at its end
     auto.dirty = false;
     ABCM.state.prune();
     return ABCM.checkboxes.attachAll();

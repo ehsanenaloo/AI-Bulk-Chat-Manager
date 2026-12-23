@@ -76,6 +76,8 @@
       conversation: 'a[href*="/a/chat/s/"]',
       anchorMatch: 'a[href*="/a/chat/s/"]',
       idRe: /\/a\/chat\/s\/([\w-]+)/,
+      // The link is the whole row, its menu button included. The chats of one month share a box with the month's name.
+      rowIsLink: true,
       title: null,
       history: ['.ds-scroll-area', 'nav', 'aside'],
       method: 'api',
@@ -124,6 +126,9 @@
       idRe: /\/chat\/([0-9a-f]{8}-[0-9a-f-]{27})/,
       title: null,
       history: ['[class*="sidebar-history-list"]', 'nav', 'aside'],
+      // Its confirmation dialog has no role, and on a busy computer it opens seconds after the click.
+      dialog: '.modal-container',
+      confirmWait: 15000,
       method: 'visual',
       archive: false
     },
@@ -153,13 +158,14 @@
       url: 'https://chat.z.ai/',
       color: '#2d6bff',
       // Rows are buttons without an address: a chat is known by its title and place (see dom.titleKey).
-      conversation: '.AgentChatList .group > button',
-      anchorMatch: '.AgentChatList .group > button',
+      // Since 2026-12 a row is li > button[data-slot] + menu button; before that .group > button.
+      conversation: '.AgentChatList [data-slot="sidebar-menu-item"] > button[data-slot="sidebar-menu-button"], .AgentChatList .group > button',
+      anchorMatch: '.AgentChatList [data-slot="sidebar-menu-item"] > button[data-slot="sidebar-menu-button"], .AgentChatList .group > button',
       idRe: /^$/,
       idFromTitle: true,
       title: null,
       history: ['.AgentChatList', 'nav', 'aside'],
-      // The menu trigger is a div, not a button.
+      // The menu trigger was a div before 2026-12.
       menuButton: '[aria-haspopup="menu"]',
       // The confirmation dialog fades in slowly.
       confirmWait: 5000,
@@ -172,10 +178,11 @@
       hosts: ['www.perplexity.ai', 'perplexity.ai'],
       url: 'https://www.perplexity.ai/',
       color: '#20808d',
-      // Threads live at /search/{uuid}. The link only covers its row; its aria-label carries the title.
-      conversation: 'a[href^="/search/"]',
-      anchorMatch: 'a[href^="/search/"]',
-      idRe: /\/search\/([\w-]+)/,
+      // Threads live at /session/{uuid} since 2026-12, /search/{uuid} before that. The older link only covers its row;
+      // its aria-label carries the title.
+      conversation: 'a[href^="/session/"], a[href^="/search/"]',
+      anchorMatch: 'a[href^="/session/"], a[href^="/search/"]',
+      idRe: /\/(?:session|search)\/([\w-]+)/,
       title: null,
       history: ['nav', 'aside'],
       method: 'api',

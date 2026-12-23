@@ -20,7 +20,7 @@
     grok: /^\/c\/([0-9a-fA-F-]{8,})\/?$/,
     gemini: /^(?:\/u\/\d+)?\/app\/([\w-]{8,})\/?$/,
     deepseek: /^\/a\/chat\/s\/([\w-]{8,})\/?$/,
-    perplexity: /^\/search\/([\w-]{8,})\/?$/
+    perplexity: /^\/(?:session|search)\/([\w-]{8,})\/?$/
   };
   const GROK_CHUNK = 20;
   const GROK_MAX_NODES = 2000;
@@ -66,6 +66,8 @@
     return fail(`http-${res.status}`);
   }
 
+  const fetchText = (url, init) => ABCM.apiEngine.timedFetch(url, init, { bodyMs: ABCM.config.api.readTimeoutMs });
+
   async function readChatgpt(id, url) {
     const cfg = ABCM.config.api.chatgpt;
     for (const force of [false, true]) {
@@ -73,7 +75,7 @@
       if (!token) return fail('auth');
       let res;
       try {
-        res = await ABCM.apiEngine.timedFetch(abs(`${cfg.conversation}${encodeURIComponent(id)}`), { credentials: 'include', headers: { Accept: 'application/json', Authorization: `Bearer ${token}` } });
+        res = await fetchText(abs(`${cfg.conversation}${encodeURIComponent(id)}`), { credentials: 'include', headers: { Accept: 'application/json', Authorization: `Bearer ${token}` } });
       } catch (_) {
         return fail('network');
       }
@@ -92,7 +94,7 @@
     const base = ABCM.config.api.claude.organizations;
     let res;
     try {
-      res = await ABCM.apiEngine.timedFetch(abs(`${base}/${encodeURIComponent(org)}/chat_conversations/${encodeURIComponent(id)}?tree=True&rendering_mode=messages&render_all_tools=true`), { credentials: 'include', headers: { Accept: 'application/json' } });
+      res = await fetchText(abs(`${base}/${encodeURIComponent(org)}/chat_conversations/${encodeURIComponent(id)}?tree=True&rendering_mode=messages&render_all_tools=true`), { credentials: 'include', headers: { Accept: 'application/json' } });
     } catch (_) {
       return fail('network');
     }
@@ -107,19 +109,19 @@
     const headers = () => ({ Accept: 'application/json', ...(typeof g.crypto?.randomUUID === 'function' ? { 'x-xai-request-id': g.crypto.randomUUID() } : {}) });
     let res;
     try {
-      res = await ABCM.apiEngine.timedFetch(abs(`${base}/${encodeURIComponent(id)}/response-node`), { credentials: 'include', headers: headers() });
+      res = await fetchText(abs(`${base}/${encodeURIComponent(id)}/response-node`), { credentials: 'include', headers: headers() });
     } catch (_) {
       return fail('network');
     }
     if (!res.ok) return statusFailure(res);
     const nodeData = await res.json().catch(() => null);
     if (!nodeData || !Array.isArray(nodeData.responseNodes)) return fail('bad-answer');
-    const ids = nodeData.responseNodes.filter((n) => n && n.responseId && !n.threadParentId).map((n) => n.responseId).slice(-GROK_MAX_NODES);
+    const ids = nodeData.responseNodes.filter((n) => n && n.responseId && !n.threadParentId).map((n) => n.responseId).slice(-GROK_MAX_NODES); // what is cut off here counts as gaps
     const responses = [];
     for (let i = 0; i < ids.length; i += GROK_CHUNK) {
       let chunk;
       try {
-        chunk = await ABCM.apiEngine.timedFetch(abs(`${base}/${encodeURIComponent(id)}/load-responses`), { method: 'POST', credentials: 'include', headers: { ...headers(), 'Content-Type': 'application/json' }, body: JSON.stringify({ responseIds: ids.slice(i, i + GROK_CHUNK) }) });
+        chunk = await fetchText(abs(`${base}/${encodeURIComponent(id)}/load-responses`), { method: 'POST', credentials: 'include', headers: { ...headers(), 'Content-Type': 'application/json' }, body: JSON.stringify({ responseIds: ids.slice(i, i + GROK_CHUNK) }) });
       } catch (_) {
         return fail('network');
       }
@@ -163,7 +165,7 @@
     const cfg = ABCM.config.api.perplexity;
     let res;
     try {
-      res = await ABCM.apiEngine.timedFetch(abs(`${cfg.thread}${encodeURIComponent(id)}?with_schematized_response=true&${cfg.query}&limit=100`), { credentials: 'include', headers: { Accept: 'application/json' } });
+      res = await fetchText(abs(`${cfg.thread}${encodeURIComponent(id)}?with_schematized_response=true&${cfg.query}&limit=100`), { credentials: 'include', headers: { Accept: 'application/json' } });
     } catch (_) {
       return fail('network');
     }
@@ -180,7 +182,7 @@
     if (!token) return fail('auth');
     let res;
     try {
-      res = await ABCM.apiEngine.timedFetch(abs(`${ABCM.config.api.deepseek.history}?chat_session_id=${encodeURIComponent(id)}`), { credentials: 'include', headers: ABCM.apiEngine.deepseekHeaders(token) });
+      res = await fetchText(abs(`${ABCM.config.api.deepseek.history}?chat_session_id=${encodeURIComponent(id)}`), { credentials: 'include', headers: ABCM.apiEngine.deepseekHeaders(token) });
     } catch (_) {
       return fail('network');
     }
@@ -220,7 +222,9 @@
       if (!cursor) break;
     }
     if (!turns.length) return fail('empty');
-    return { ok: true, conversation: ABCM.conversation.fromGeminiRpc(turns.reverse(), { id, url, title }) };
+    const conversation = ABCM.conversation.fromGeminiRpc(turns.reverse(), { id, url, title });
+    conversation.incomplete = Boolean(cursor); // the page limit was reached before the oldest turn
+    return { ok: true, conversation };
   }
 
   const MAX_PICTURE_SIDE = 4096;

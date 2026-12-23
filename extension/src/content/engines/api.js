@@ -56,22 +56,50 @@
     return { ok: false, unknown: true, reason: error?.name === 'TimeoutError' ? 'api-timeout' : 'api-network-error' };
   }
 
-  /** fetch() that gives up after config.api.timeoutMs and always releases its timer. */
-  async function timedFetch(url, init = {}) {
+  const timeoutError = () => Object.assign(new Error('timeout'), { name: 'TimeoutError' });
+
+  /** A change whose reply could not be read may or may not have been made. */
+  const unreadableReply = (error) => (error?.name === 'TimeoutError' ? failure(error) : { ok: false, unknown: true, reason: 'api-bad-answer' });
+
+  const limited = new WeakSet();
+  /** Gives json() and text() a time limit: a reply can start and never end. After Stop only a short grace is left. */
+  function limitBody(res, controller, bodyMs) {
+    if (!res || limited.has(res)) return res;
+    limited.add(res);
+    for (const name of ['json', 'text']) {
+      const readBody = res[name];
+      if (typeof readBody !== 'function') continue;
+      res[name] = () => new Promise((resolve, reject) => {
+        const started = Date.now();
+        let stoppedAt = 0;
+        const timer = setInterval(() => {
+          const now = Date.now();
+          if (!stoppedAt && ABCM.state?.stopRequested) stoppedAt = now;
+          if (now - started < bodyMs && !(stoppedAt && now - stoppedAt >= cfg().stopGraceMs)) return;
+          clearInterval(timer);
+          reject(timeoutError());
+          controller.abort();
+        }, Math.min(100, bodyMs));
+        Promise.resolve(readBody.call(res)).then(resolve, reject).finally(() => clearInterval(timer));
+      });
+    }
+    return res;
+  }
+
+  /**
+   * fetch() that gives up when no reply starts within config.api.timeoutMs, or when the reply does not end within bodyMs
+   * (the same limit unless the caller expects a long text).
+   */
+  async function timedFetch(url, init = {}, { bodyMs = 0 } = {}) {
     const limit = Number(cfg().timeoutMs) > 0 ? Number(cfg().timeoutMs) : 0;
     if (!limit || typeof g.AbortController !== 'function') return g.fetch(url, init);
     const controller = new g.AbortController();
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; controller.abort(); }, limit);
     try {
-      return await g.fetch(url, { ...init, signal: controller.signal });
+      return limitBody(await g.fetch(url, { ...init, signal: controller.signal }), controller, bodyMs || limit);
     } catch (error) {
-      if (timedOut) {
-        const timeout = new Error('timeout');
-        timeout.name = 'TimeoutError';
-        throw timeout;
-      }
-      throw error;
+      throw timedOut ? timeoutError() : error;
     } finally {
       clearTimeout(timer);
     }
@@ -215,16 +243,18 @@
   const normTitle = (value) => String(value || '').replace(/\s+/g, ' ').trim();
 
   /**
-   * The whole chat list as title -> id, or title -> null when more than one chat has that title.
+   * The whole chat list: map is title -> id, or title -> null when more than one chat has that title; all is
+   * title -> every id with that title.
    * Throws when the list cannot be read to its end: a cut list cannot show that a title is unique.
    */
   async function loadGrokTitles() {
     const byTitle = new Map();
+    const all = new Map();
     let token = '';
     for (let pages = 0; pages < GROK_LIST_MAX_PAGES; pages++) {
       const query = `pageSize=${GROK_LIST_PAGE}${token ? `&pageToken=${encodeURIComponent(token)}` : ''}`;
       const res = await timedFetch(abs(`${cfg().grok.chat}?${query}`), { credentials: 'include', headers: { Accept: 'application/json' } });
-      if (!res.ok || res.redirected) throw new Error(`list-${res.status}`);
+      if (!res.ok || res.redirected) throw Object.assign(new Error(`list-${res.status}`), { outside: true });
       const page = await res.json().catch(() => null);
       if (!page || !Array.isArray(page.conversations)) throw new Error('list-shape');
       for (const chat of page.conversations) {
@@ -232,9 +262,10 @@
         if (!title) continue;
         const id = String(chat?.conversationId || '');
         byTitle.set(title, byTitle.has(title) || !UUID_RE.test(id) ? null : id);
+        all.set(title, [...(all.get(title) || []), id]);
       }
       token = String(page.nextPageToken || '');
-      if (!token) return byTitle;
+      if (!token) return { map: byTitle, all };
     }
     throw new Error('list-too-long');
   }
@@ -245,9 +276,9 @@
     if (!ABCM.dom.getAllConversations().some((row) => ABCM.dom.isLinkless(row))) return; // link rows carry their own ids
     if (!force && memo.grokTitles && Date.now() - memo.grokTitles.at < GROK_LIST_AGE_MS) return;
     try {
-      memo.grokTitles = { map: await loadGrokTitles(), at: Date.now() };
+      memo.grokTitles = { ...await loadGrokTitles(), at: Date.now() };
     } catch (error) {
-      memo.grokTitles = { map: new Map(), at: Date.now() };
+      memo.grokTitles = { map: new Map(), all: null, at: Date.now() };
       ABCM.warn('the chat list was not read', error);
     }
   }
@@ -255,6 +286,11 @@
   /** The id of the only chat with this title, or '' when none or several have it. */
   function idForTitle(title) {
     return memo.grokTitles?.map.get(normTitle(title)) || '';
+  }
+
+  /** Every id the list gives for this title, or null when the list was not read: then the row can be any chat. */
+  function idsForTitle(title) {
+    return memo.grokTitles?.all ? memo.grokTitles.all.get(normTitle(title)) || [] : null;
   }
 
   /** A row id that came from the list must still come out the same from the latest list. A link row carries its own id. */
@@ -290,15 +326,17 @@
   // The page lists a thread by its slug (the id in the sidebar link); deleting needs the thread's entry id and write token,
   // which the thread list holds. The list is read once per run and again only when a slug is missing from it.
   const PERPLEXITY_LIST_AGE_MS = 60 * 1000;
+  const PERPLEXITY_LIST_FRESH_MS = 5 * 1000;
 
   async function loadPerplexityThreads() {
     const map = new Map();
     const url = abs(`${cfg().perplexity.list}?${cfg().perplexity.query}`);
     for (let offset = 0, pages = 0; pages < 200; pages++) {
       const res = await timedFetch(url, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ limit: 20, ascending: false, offset, search_term: '', exclude_asi: false }) });
-      if (!res.ok) throw new Error(`list-${res.status}`);
-      const page = await res.json().catch(() => null);
-      if (!Array.isArray(page) || !page.length) break;
+      if (!res.ok) throw Object.assign(new Error(`list-${res.status}`), { res });
+      const page = await res.json();
+      if (!Array.isArray(page)) throw new Error('list-shape');
+      if (!page.length) break;
       for (const item of page) if (item?.slug && item?.uuid) map.set(String(item.slug), { uuid: String(item.uuid), token: String(item.read_write_token || '') });
       offset += page.length;
     }
@@ -310,18 +348,30 @@
     const now = Date.now();
     if (!force && memo.perplexity && now - memo.perplexity.at < PERPLEXITY_LIST_AGE_MS) return memo.perplexity.promise;
     const promise = loadPerplexityThreads();
-    memo.perplexity = { at: now, promise };
+    const list = { at: now, readAt: 0, again: force, promise };
+    memo.perplexity = list;
+    promise.then(() => { list.readAt = Date.now(); }, () => {});
     promise.catch(() => { if (memo.perplexity?.promise === promise) memo.perplexity = null; });
     return promise;
+  }
+
+  /** The thread with this id. A thread that is not in the list has the list read again, but once for all missing threads. */
+  async function perplexityEntry(id) {
+    const found = (await perplexityThreads(false)).get(id);
+    if (found) return found;
+    const list = memo.perplexity;
+    const known = list && (list.again || Date.now() - list.readAt < PERPLEXITY_LIST_FRESH_MS);
+    return (await perplexityThreads(!known)).get(id) || null;
   }
 
   async function perplexityAction(operation, id) {
     if (operation !== 'DELETE') return { ok: false, reason: 'archive-unsupported' };
     let entry = null;
-    try {
-      entry = (await perplexityThreads(false)).get(id) || (await perplexityThreads(true)).get(id);
-    } catch (error) {
-      return /^list-(401|403)$/.test(error?.message) ? { ok: false, reason: 'api-auth-failed' } : failure(error);
+    try { entry = await perplexityEntry(id); } catch (error) {
+      // Only the list was asked for, so nothing has changed and the chat can be tried again.
+      const { reason, retryAfterMs } = error?.res ? result(error.res) : error?.message === 'list-shape' || error?.name === 'SyntaxError' ? { reason: 'api-bad-answer' } : failure(error);
+      if (reason === 'api-http-401' || reason === 'api-http-403') return { ok: false, reason: 'api-auth-failed' };
+      return retryAfterMs === undefined ? { ok: false, reason } : { ok: false, reason, retryAfterMs };
     }
     if (!entry) return { ok: false, reason: 'perplexity-not-listed' };
     let res;
@@ -332,7 +382,7 @@
     const verdict = result(res);
     if (!verdict.ok) return verdict;
     let reply = null;
-    try { reply = await res.json(); } catch (_) { return { ok: false, unknown: true, reason: 'api-bad-answer' }; }
+    try { reply = await res.json(); } catch (error) { return unreadableReply(error); }
     if (reply?.status === 'success') { try { (await perplexityThreads(false)).delete(id); } catch (_) { /* the list is read again next time */ } return { ok: true, verified: true, via: 'api' }; }
     return reply?.status ? { ok: false, reason: `api-status-${String(reply.status).slice(0, 20)}` } : { ok: false, unknown: true, reason: 'api-bad-answer' };
   }
@@ -359,7 +409,7 @@
     const verdict = result(res);
     if (!verdict.ok) return verdict;
     let reply = null;
-    try { reply = await res.json(); } catch (_) { return { ok: false, unknown: true, reason: 'api-bad-answer' }; }
+    try { reply = await res.json(); } catch (error) { return unreadableReply(error); }
     // The site answers HTTP 200 with its own code: 0 is done, anything else says nothing changed.
     if (reply?.code === 0 && reply?.data?.biz_code === 0) return { ok: true, verified: true, via: 'api' };
     if (reply && (reply.code !== 0 || reply.data?.biz_code !== 0)) return { ok: false, reason: `api-code-${reply.data?.biz_code ?? reply.code}` };
@@ -371,6 +421,9 @@
   // and the session id (FdrFJe). They sit in an inline script as plain text, which this script can read; it
   // cannot read the page's JS variables. The page address (/app) is fetched only when no such script is found.
   const GEMINI_KEYS = { at: 'SNlM0e', bl: 'cfb2h', sid: 'FdrFJe' };
+
+  /** A second signed-in Google account lives under /u/<n>: without it a call goes to the default account, which answers "done" for a chat it does not have. */
+  const geminiAccount = () => /^\/u\/\d+(?=\/|$)/.exec(g.location.pathname)?.[0] || '';
 
   function geminiTokensFrom(text) {
     const pick = (key) => new RegExp(`"${key}":"([^"]+)"`).exec(text)?.[1] || '';
@@ -389,7 +442,7 @@
     }
     if (!tokens) {
       try {
-        const res = await timedFetch(abs(cfg().gemini.page), { credentials: 'include' });
+        const res = await timedFetch(abs(`${geminiAccount()}${cfg().gemini.page}`), { credentials: 'include' });
         if (res.ok) tokens = geminiTokensFrom(await res.text());
       } catch (_) { /* no tokens: the page UI will do it */ }
     }
@@ -409,16 +462,16 @@
   }
 
   async function geminiPost(tokens, rpc, payload, id) {
-    const url = new g.URL(abs(cfg().gemini.batchexecute));
+    const url = new g.URL(abs(`${geminiAccount()}${cfg().gemini.batchexecute}`));
     url.searchParams.set('rpcids', rpc);
-    url.searchParams.set('source-path', `/app/${id}`);
+    url.searchParams.set('source-path', `${geminiAccount()}${cfg().gemini.page}${id ? `/${id}` : ''}`);
     url.searchParams.set('bl', tokens.bl);
     if (tokens.sid) url.searchParams.set('f.sid', tokens.sid);
     url.searchParams.set('hl', g.document.documentElement.lang || 'en');
     url.searchParams.set('_reqid', String(100000 + Math.floor(Math.random() * 900000)));
     url.searchParams.set('rt', 'c');
     const body = new g.URLSearchParams({ 'f.req': JSON.stringify([[[rpc, JSON.stringify(payload), null, 'generic']]]), at: tokens.at }).toString();
-    return timedFetch(url.href, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' }, body });
+    return timedFetch(url.href, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' }, body }, { bodyMs: rpc === cfg().gemini.deleteRpc ? 0 : cfg().readTimeoutMs });
   }
 
   /**
@@ -440,7 +493,7 @@
     const verdict = result(res);
     if (!verdict.ok) return verdict;
     let text = '';
-    try { text = await res.text(); } catch (_) { return { ok: false, unknown: true, reason: 'api-bad-answer' }; }
+    try { text = await res.text(); } catch (error) { return unreadableReply(error); }
     const entry = geminiEntry(text, rpc);
     // Success is a reply for this call with no error code; anything else may or may not have changed something.
     if (entry && entry[5] == null) return { ok: true, verified: true, via: 'api', entry };
@@ -491,17 +544,17 @@
     const id = record?.id;
     const anchors = new Set();
     const known = record?.anchor || (id ? ABCM.state.get(id)?.anchor : null);
-    if (known) anchors.add(known);
+    if (known && ABCM.dom.showsChat(known, record)) anchors.add(known);
     // The same chat can be listed twice (for example under Recents and inside a Project): every row goes.
     if (id) { try { for (const a of ABCM.dom.getAllConversations()) if (ABCM.dom.idFromElement(a) === id) anchors.add(a); } catch (_) { /* the list is not readable now */ } }
     for (const anchor of anchors) {
       try { ABCM.checkboxes.detach(anchor); } catch (_) { /* row already gone */ }
       try {
         if (!anchor.isConnected) continue;
-        (ABCM.dom.rowOf(anchor) || anchor).setAttribute('data-abcm-retired', '1');
+        (ABCM.dom.rowOf(anchor) || anchor).setAttribute('data-abcm-retired', id || '1');
       } catch (_) { /* row already gone */ }
     }
   }
 
-  ABCM.define('apiEngine', { deepseekToken, deepseekHeaders, isEnabled, canUndoArchive, prepare, loadRowIds, idForTitle, run, retireRow, getAccessToken, getClaudeOrg, geminiRpc, timedFetch, parseRetryAfter, _memo: memo });
+  ABCM.define('apiEngine', { deepseekToken, deepseekHeaders, isEnabled, canUndoArchive, prepare, loadRowIds, idForTitle, idsForTitle, run, retireRow, getAccessToken, getClaudeOrg, geminiRpc, timedFetch, parseRetryAfter, _memo: memo });
 })(globalThis);

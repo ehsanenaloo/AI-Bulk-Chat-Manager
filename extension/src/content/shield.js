@@ -5,8 +5,9 @@
   moment. The shield is a transparent layer over the page (below this extension's panel) that takes real
   mouse and touch input, and a key filter that drops real key presses outside the panel. Events the
   extension itself sends are script events (isTrusted is false) and pass: they go straight to their target.
-  The panel stays usable, so Stop always works, and a click on one of this extension's own checkboxes still
-  ticks or unticks it (a chat unticked during a run is skipped). Nothing is kept: off() removes the layer and the filters.
+  The panel stays usable, so Stop always works, and a click over one of this extension's own checkboxes still
+  ticks or unticks it (a chat unticked during a run is skipped). The layer does that itself: a click passed on to
+  the page would land on the site's own dialog background when a dialog is open, and could close it. Nothing is kept: off() removes the layer and the filters.
 */
 (function (g) {
   'use strict';
@@ -20,6 +21,7 @@
 
   let layer = null;
   let lastHint = 0;
+  let pressed = null; // the checkbox a click started on
 
   const fromPanel = (event) => event.composedPath().some((el) => el?.nodeType === 1 && el.hasAttribute?.('data-abcm-root'));
 
@@ -30,24 +32,24 @@
     try { ABCM.panel?.toast?.(ABCM.i18n.t('running.hold')); } catch (_) { /* the panel is not mounted */ }
   }
 
-  /** Whether the point is over one of this extension's own checkboxes. */
-  function overCheckbox(x, y) {
-    return Array.from(g.document.querySelectorAll('[data-abcm-checkbox]')).some((el) => {
-      const r = el.getBoundingClientRect();
-      return r.width > 0 && r.height > 0 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
-    });
+  /** This extension's checkbox under the point, or null; also null where a menu or dialog of the site covers it. */
+  function checkboxAt(x, y) {
+    const stack = g.document.elementsFromPoint(x, y).filter((el) => el !== layer);
+    if (stack[0]?.closest('[role="dialog"], [role="alertdialog"], [role="menu"]')) return null;
+    return stack.find((el) => el.hasAttribute('data-abcm-checkbox')) || null;
   }
 
-  /** Over a checkbox the layer lets real input through, so a chat can still be unticked during a run. */
   function track(event) {
-    if (layer) layer.style.setProperty('pointer-events', overCheckbox(event.clientX, event.clientY) ? 'none' : 'auto', 'important');
+    if (layer) layer.style.setProperty('cursor', checkboxAt(event.clientX, event.clientY) ? 'pointer' : 'progress', 'important');
   }
 
   function swallow(event) {
     if (!event.isTrusted) return;
     event.preventDefault();
     event.stopImmediatePropagation();
-    hint();
+    if (event.type === 'pointerdown') pressed = event.button === 0 ? checkboxAt(event.clientX, event.clientY) : null;
+    if (event.type === 'pointerup' && pressed && checkboxAt(event.clientX, event.clientY) === pressed) ABCM.checkboxes.toggle(pressed);
+    if (!pressed) hint();
   }
 
   function filterKeys(event) {
@@ -77,6 +79,7 @@
     for (const type of MOVE_EVENTS) g.removeEventListener(type, track, true);
     layer.remove();
     layer = null;
+    pressed = null;
   }
 
   ABCM.define('shield', { on, off, isOn: () => Boolean(layer) });

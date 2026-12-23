@@ -35,38 +35,50 @@
     return result;
   }
 
+  /** Why a chat that was read is still not a full copy: older messages missing, gaps, or no message at all. '' when it is. */
+  function shortfall(conversation) {
+    if (!conversation.messages?.length) return 'empty';
+    return conversation.incomplete || conversation.gaps ? 'incomplete' : '';
+  }
+
   /**
-   * items: [{ id, title, url }]. Returns { operation: 'EXPORT', total, succeeded, stopped, failures, unknown, file }.
+   * items: [{ id, title, url }]. Returns { operation: 'EXPORT', total, succeeded, stopped, failures, unknown, file, saved }.
+   * saved: the ids whose text is in the file. complete: a chat that could not be read in full counts as failed and
+   * is left out (used before a delete).
    * failures: [{ id, title, reason }] with a reader reason ('auth', 'not-found', 'rate-limited', 'network' ...).
    */
-  async function run(items, { format = 'md', options = {}, onProgress = () => {}, pause = ABCM.config.delays.long } = {}) {
+  async function run(items, { format = 'md', options = {}, onProgress = () => {}, pause = ABCM.config.delays.long, complete = false } = {}) {
     if (!FORMATS.includes(format)) throw new Error(`Unknown bulk export format: ${format}`);
     ABCM.state.clearStop();
     ABCM.state.setStatus('running'); // the panel cannot be closed while chats are being read
     try {
-      return await exportAll(items, { format, options, onProgress, pause });
+      return await exportAll(items, { format, options, onProgress, pause, complete });
     } finally {
       ABCM.state.clearStop();
       ABCM.state.setStatus('ready');
     }
   }
 
-  async function exportAll(items, { format, options, onProgress, pause }) {
+  async function exportAll(items, { format, options, onProgress, pause, complete }) {
     const total = items.length;
     const files = [];
     const failures = [];
+    const saved = [];
     const used = new Set();
     let done = 0;
     let stopped = false;
     for (const item of items) {
       if (ABCM.state.stopRequested) { stopped = true; break; }
       onProgress({ done, total, failed: failures.length, currentTitle: item.title || '' });
-      const result = await readOne(item);
+      let result = await readOne(item);
+      const missing = result.ok && complete ? shortfall(result.conversation) : '';
+      if (missing) result = { ok: false, reason: missing };
       if (result.ok) {
         try {
           const conversation = { ...result.conversation, title: result.conversation.title || item.title || '' };
           const data = ABCM.conversation.build(format, conversation, options);
           files.push({ name: uniqueName(ABCM.conversation.filename(format, conversation), used), data });
+          saved.push(item.id);
         } catch (_) {
           failures.push({ id: item.id, title: item.title || '', reason: 'other' });
         }
@@ -84,7 +96,7 @@
       file = `${site?.id || 'chat'}-chats-${new Date().toISOString().slice(0, 10)}.zip`;
       ABCM.conversation.saveBlob(new g.Blob([ABCM.zip.create(files)], { type: 'application/zip' }), file);
     }
-    return { operation: 'EXPORT', requested: total, total, succeeded: files.length, stopped, failures, unknown: [], file };
+    return { operation: 'EXPORT', requested: total, total, succeeded: files.length, stopped, failures, unknown: [], file, saved };
   }
 
   ABCM.define('bulkExport', { FORMATS, run, uniqueName });

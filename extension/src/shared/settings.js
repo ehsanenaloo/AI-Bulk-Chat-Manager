@@ -58,67 +58,57 @@
   let current = normalize(null);
   const listeners = new Set();
 
-  async function load() {
+  /** The stored settings, with the Fast mode choice of an older version when no newer one is stored. */
+  async function read() {
     const stored = await ABCM.ext.storageGet([KEY, LEGACY_FAST_KEY]);
     const raw = stored?.[KEY] && typeof stored[KEY] === 'object' ? { ...stored[KEY] } : {};
     if (!('fastMode' in raw) && typeof stored?.[LEGACY_FAST_KEY] === 'boolean') raw.fastMode = stored[LEGACY_FAST_KEY];
-    current = normalize(raw);
+    return normalize(raw);
+  }
+
+  async function load() {
+    current = await read();
     return current;
   }
 
   // Writes in this context run one after another, so two quick saves cannot read the same old value.
   let writeQueue = Promise.resolve();
-
-  /** Reads the stored settings, merges the patch and writes the result. Callers in one context are serialized. */
-  function commit(patch) {
-    const run = writeQueue.then(async () => {
-      const stored = await ABCM.ext.storageGet([KEY]);
-      const base = normalize(stored?.[KEY]);
-      const next = normalize({ ...base, ...(patch && typeof patch === 'object' ? patch : {}) });
-      await ABCM.ext.storageSet({ [KEY]: next });
-      current = next;
-      return next;
-    });
+  function enqueue(write) {
+    const run = writeQueue.then(async () => { current = await write(); return current; });
     writeQueue = run.catch(() => {});
     return run;
   }
 
-  const WRITER_TIMEOUT_MS = 8000;
+  /** Reads the stored settings, merges the patch and writes the result. Callers in one context are serialized. */
+  const commit = (patch) => enqueue(async () => {
+    const next = normalize({ ...await read(), ...(patch && typeof patch === 'object' ? patch : {}) });
+    await ABCM.ext.storageSet({ [KEY]: next });
+    return next;
+  });
+
+  /** Removes the stored settings, also the value of an older version, so every default is back. */
+  const commitReset = () => enqueue(async () => {
+    await ABCM.ext.storageRemove([KEY, LEGACY_FAST_KEY]);
+    return normalize(null);
+  });
 
   /**
-   * Asks the background worker, the one writer shared by every page, to save the patch.
-   * Returns the saved settings, or null when there is no worker to ask (no receiver, no reply).
-   * Throws when the worker was reached but did not finish in time or refused: it may still write,
-   * so the page must not write the same change itself.
+   * The background worker is the one writer shared by every page, so two pages changing different fields at once both
+   * keep their change. Only when there is no worker does the page write by itself. A late, lost or refused change is
+   * reported as failed and can be tried again.
    */
-  async function saveViaWriter(patch) {
-    let timer = null;
-    const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve('timeout'), WRITER_TIMEOUT_MS); });
-    let reply;
-    try {
-      reply = await Promise.race([ABCM.ext.sendMessage({ type: 'ABCM_SAVE_SETTINGS', patch }), timeout]);
-    } catch (_) {
-      return null; // nobody is listening
-    } finally {
-      clearTimeout(timer);
-    }
-    if (reply === 'timeout') throw new Error('settings-save-timeout');
-    if (reply == null) return null;
-    if (!reply.ok || !reply.settings) throw new Error('settings-save-failed');
-    return normalize(reply.settings);
+  async function viaWriter(message, writeHere) {
+    const reply = await ABCM.ext.askWriter(message);
+    if (reply === null) return writeHere();
+    if (!reply.ok || !reply.settings) throw new Error(reply.error === 'timeout' ? 'settings-save-timeout' : 'settings-save-failed');
+    current = normalize(reply.settings);
+    return current;
   }
 
-  /**
-   * Saves a partial change. The popup, the options page and every content script send it to the
-   * background worker, which applies them one at a time, so two pages changing different fields at
-   * once both keep their change. Only when there is no worker at all does the page save by itself; if
-   * the worker is slow or fails, the save is reported as failed and can be tried again.
-   */
-  async function save(patch) {
-    const viaWriter = await saveViaWriter(patch);
-    if (viaWriter) { current = viaWriter; return viaWriter; }
-    return commit(patch);
-  }
+  /** Saves a partial change. */
+  const save = (patch) => viaWriter({ type: 'ABCM_SAVE_SETTINGS', patch }, () => commit(patch));
+
+  const reset = () => viaWriter({ type: 'ABCM_RESET_SETTINGS' }, commitReset);
 
   function onChange(listener) {
     listeners.add(listener);
@@ -143,7 +133,9 @@
     normalize,
     load,
     save,
+    reset,
     commit,
+    commitReset,
     onChange,
     get: () => current
   });

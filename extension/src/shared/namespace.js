@@ -27,6 +27,18 @@
   let version = '0.0.0';
   try { version = g.chrome?.runtime?.getManifest?.().version || version; } catch (_) { /* orphaned or no manifest in tests */ }
 
+  // Leaving or reloading a page ends its open requests with "Failed to fetch", right after pagehide.
+  let leaving = false;
+  g.addEventListener?.('pagehide', () => { leaving = true; });
+  g.addEventListener?.('pageshow', () => { leaving = false; });
+
+  /**
+   * Whether an error is not a fault of the extension: no connection, no answer in time, or a site that refused (marked
+   * with outside). The panel tells the user about these.
+   */
+  const outside = (error) => !!error && (error.outside === true || error.name === 'TimeoutError' || error.name === 'AbortError'
+    || (error.name === 'TypeError' && /^(Failed to fetch|NetworkError when|Load failed)/.test(error.message)));
+
   g.ABCM = {
     version,
     isAlive: alive,
@@ -34,7 +46,12 @@
     /** Registers a module on the namespace and returns it. */
     define(name, value) { this[name] = value; return value; },
     log(...args) { if (this.debug) console.log('[ABCM]', ...args); },
-    warn(...args) { console.warn('[ABCM]', ...args); },
+    /** For faults of the extension only. Quiet while the page is being left, and in an orphaned copy, whose calls all fail. */
+    warn(...args) {
+      if (!alive() || leaving) return;
+      if (args.some(outside)) this.log(...args);
+      else console.warn('[ABCM]', ...args);
+    },
     debug: false,
     /** Ignore events that scripts on the page dispatch (real clicks and keys only). Tests turn this off. */
     trustedOnly: true

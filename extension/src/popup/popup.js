@@ -100,7 +100,7 @@
       const paint = () => el.setAttribute('aria-checked', String(!!ABCM.settings.get()[key]));
       paint();
       el.addEventListener('click', async () => {
-        await ABCM.settings.save({ [key]: !ABCM.settings.get()[key] });
+        try { await ABCM.settings.save({ [key]: !ABCM.settings.get()[key] }); } catch (_) { /* the switch shows the stored value */ }
         paint();
       });
     };

@@ -24,24 +24,9 @@
     return (c ^ 0xffffffff) >>> 0;
   }
 
-  /** UTF-8 bytes of a string. Lone surrogates become U+FFFD, as in a normal encoder. */
-  function utf8(text) {
-    const out = [];
-    const s = String(text);
-    for (let i = 0; i < s.length; i++) {
-      let cp = s.charCodeAt(i);
-      if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < s.length && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
-        cp = 0x10000 + ((cp - 0xd800) << 10) + (s.charCodeAt(++i) - 0xdc00);
-      } else if (cp >= 0xd800 && cp <= 0xdfff) {
-        cp = 0xfffd;
-      }
-      if (cp < 0x80) out.push(cp);
-      else if (cp < 0x800) out.push(0xc0 | (cp >> 6), 0x80 | (cp & 63));
-      else if (cp < 0x10000) out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
-      else out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
-    }
-    return Uint8Array.from(out);
-  }
+  /** UTF-8 bytes of a string. Lone surrogates become U+FFFD. */
+  const encoder = new g.TextEncoder();
+  const utf8 = (text) => encoder.encode(String(text));
 
   /** files: [{ name, data: Uint8Array | string }] in the order to write. Returns the archive as a Uint8Array. */
   function create(files, when = new Date()) {

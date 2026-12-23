@@ -15,6 +15,9 @@
 
   async function start() {
     await ABCM.ready; // boot (settings, language) finishes first; undefined in unit tests, which is fine
+    if (!ABCM.i18n.loaded()) { // the texts could not be loaded when the page started: ask again before the panel shows
+      try { await ABCM.i18n.init(ABCM.settings.get().language); await ABCM.panel.refreshLanguage(); } catch (error) { ABCM.warn('language unavailable', error); }
+    }
     if (active) {
       await ABCM.panel.open();
       return snapshot();

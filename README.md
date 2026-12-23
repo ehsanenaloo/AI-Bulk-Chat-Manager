@@ -40,8 +40,8 @@ Deleting chats one by one means open the menu, click Delete, confirm, repeat. Af
 | | |
 | --- | --- |
 | **Floating panel in the page** <br> It stays open while you click in the sidebar and shows the live count, so you never reopen a popup. Drag it, minimize it, or finish with one click. | **Fast, or by the book** <br> Fast mode asks the site directly. If that fails, or you turn it off, the extension clicks through the site's own menus like a person. |
-| **Select the way you like** <br> Select all, invert, by title text, the oldest N, Shift-click ranges, and *Load all older chats* to reach your whole history. | **You confirm, every time** <br> A list of exactly what will change, the safe button focused, and an extra tick for big deletes. |
-| **Honest results** <br> Progress while it works, **Stop** at any time, and a summary. Chats that fail stay selected with the reason, so you can retry. | **Export first** <br> Save the selected chats' titles and links as JSON, CSV or Markdown before you delete anything. |
+| **Select the way you like** <br> Select all, invert, by title text, the oldest N, chats not used for some days, Shift-click ranges, and *Load all older chats* to reach your whole history. Protect the chats you want to keep. | **You confirm, every time** <br> A list of exactly what will change, the safe button focused, and an extra tick for big deletes. |
+| **Honest results** <br> Progress while it works, **Stop** at any time, and a summary. Chats that fail stay selected with the reason, so you can retry. | **Export first** <br> Save the selected chats' titles and links as JSON, CSV or Markdown before you delete anything, or let the delete dialog save their text first. |
 | **Archive on ChatGPT** <br> Archive instead of delete where the site supports it. | **Looks and speaks your way** <br> Light, dark, four accent colors, 11 languages, right-to-left layouts. |
 
 <p align="center">
@@ -87,16 +87,15 @@ The [user guide](https://enaloo.com/apps/ai-bulk-chat-manager/) walks through ev
 
 ## Privacy and permissions
 
-- Everything runs in your browser. There is **no server, no account, no analytics, no ads and no remote code**.
-- It reads what a chat list shows (title and link) when you start selecting. It reads the text of a conversation only when you click Export on that conversation, or choose Chat contents for the chats you ticked, and keeps nothing. It works locally, sends your data nowhere and does not analyze or understand that text.
-- Permissions: `activeTab` and `scripting` (to attach to a tab that was open before install, when you click the icon) and `storage` (your settings). It acts only on `chatgpt.com`, `chat.openai.com`, `claude.ai`, `gemini.google.com`, `grok.com`, `chat.deepseek.com`, `perplexity.ai` (and `www.perplexity.ai`), `copilot.com` (also `copilot.microsoft.com`), `meta.ai`, `kimi.ai`, `chat.qwen.ai` and `chat.z.ai` (also `kimi.com`).
-- Fast mode sends the same kind of request the site's own interface sends, from the page, with the session you are already signed in with.
+- Everything runs in your browser. No server, no account, no tracking, no ads.
+- It reads your chat list to select chats, and the text of a chat only to make a file you ask for.
+- It sends your data nowhere and works only on the supported chat sites.
 
 Full text: [Privacy policy](docs/PRIVACY.md).
 
 ## Built to be safe
 
-Deleting is permanent, so the code is strict about it. The page-menu route chooses menu items and buttons by **label**, in more than two dozen interface languages, never by position, and never clicks "Cancel" or "Remove from project" by mistake. After a delete it checks that the chat really left the list before it counts it as done. The panel ignores clicks that come from scripts on the site, so a page cannot confirm a delete for you. The behaviour is covered by [tests](tests) that run the extension in a real browser against test doubles of the four sites.
+Deleting is permanent, so the code is strict about it. The page-menu route chooses menu items and buttons by **label**, in more than two dozen interface languages, never by position, and never clicks "Cancel" or "Remove from project" by mistake. After a delete it checks that the chat really left the list before it counts it as done. The panel ignores clicks that come from scripts on the site, so a page cannot confirm a delete for you.
 
 ## FAQ
 

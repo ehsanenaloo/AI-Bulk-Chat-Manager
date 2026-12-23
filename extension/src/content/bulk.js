@@ -39,7 +39,7 @@
     if (!id) return null;
     try {
       const stamped = g.document.querySelector(`[data-abcm-id="${g.CSS.escape(id)}"]`);
-      if (stamped?.isConnected) return stamped;
+      if (stamped?.isConnected && ABCM.dom.showsChat(stamped, ABCM.state.get(id) || { id })) return stamped;
       // A title key moves to the next chat with that title once this one is gone, so only the stamp names it.
       if (id.startsWith('t:')) return null;
       for (const row of ABCM.dom.getAllConversations()) if (ABCM.dom.idFromElement(row) === id) return row;
@@ -47,11 +47,11 @@
     return null;
   }
 
-  /** Returns the record with a connected anchor, rebinding to a fresh row when the old node went stale. */
+  /** Returns the record with a row that shows this chat, rebinding when the old node left the page or was reused for another chat. */
   function resolveLive(target) {
     const state = ABCM.state;
     const current = state.get(target?.id) || target;
-    if (!current?.id || current.anchor?.isConnected) return current;
+    if (!current?.id || state.isLive(current)) return current;
     const rebound = findLiveAnchor(current.id);
     if (!rebound) return current;
     state.diagnostics.anchorRebinds += 1;
@@ -59,9 +59,14 @@
     return state.get(current.id) || { ...current, anchor: rebound };
   }
 
+  /** The row is asked too: on Grok a row can turn out to be another chat once the list is read again. */
+  const isProtected = (record) => ABCM.state.isProtected(record.id) || (!!record.anchor && ABCM.state.isProtected(ABCM.dom.idFromElement(record.anchor)));
+
   function preflight(record) {
     if (!record?.anchor?.isConnected) return { ok: false, reason: 'conversation-detached' };
     if (!record.id) return { ok: false, reason: 'conversation-id-missing' };
+    if (!ABCM.dom.showsChat(record.anchor, record)) return { ok: false, reason: 'conversation-detached' };
+    if (isProtected(record)) return { ok: false, reason: 'protected' };
     if (!ABCM.dom.isVisible(record.anchor, { fast: true })) return { ok: false, reason: 'conversation-not-visible' };
     return { ok: true };
   }
@@ -104,6 +109,7 @@
       const live = resolveLive(target);
       const pre = preflight(live);
       if (!pre.ok) return pre;
+      if (live.checkbox && !live.checkbox.checked) return { ok: false, reason: 'selection-cleared' };
       const outcome = await ABCM.visualEngine.geminiDelete(operation, live);
       await ABCM.util.delay(ABCM.config.api.throttleMs);
       return outcome;
@@ -159,13 +165,18 @@
   /**
    * Runs `operation` ('DELETE' | 'ARCHIVE') over the current selection.
    * onProgress receives { operation, total, done, succeeded, failed, currentTitle } after each chat.
+   * only: a set of ids; selected chats outside it are left alone. skip: a map of id to reason; those chats are
+   * not touched, stay selected and are reported as failed with the reason.
    */
-  async function run(operation, { onProgress } = {}) {
+  async function run(operation, { onProgress, only = null, skip = null } = {}) {
     const state = ABCM.state;
     const site = ABCM.sites.current();
     const api = ABCM.apiEngine;
     const cfg = ABCM.config.api;
-    const requested = state.selectedRecords();
+    // Another tab can have protected a chat meanwhile, so an older list is not enough: without a fresh one nothing may be changed.
+    let locksKnown = true;
+    try { await ABCM.protect.load(); } catch (error) { locksKnown = false; ABCM.warn('protected chats were not read', error); }
+    const requested = state.selectedRecords().filter((record) => !only || only.has(record.id) || skip?.has(record.id));
 
     // Resolve every selected chat to a live row; those with none are reported, not silently dropped.
     const entries = [];
@@ -174,8 +185,16 @@
     for (const record of requested) {
       if (seen.has(record.id)) continue;
       seen.add(record.id);
+      if (skip?.has(record.id)) {
+        failures.push({ id: record.id, title: record.title, reason: skip.get(record.id) });
+        continue;
+      }
+      if (!locksKnown) {
+        failures.push({ id: record.id, title: record.title, reason: 'protected-unreadable' });
+        continue;
+      }
       const live = resolveLive(record);
-      if (!live.anchor?.isConnected) {
+      if (!state.isLive(live)) {
         failures.push({ id: record.id, title: record.title, reason: 'conversation-detached' });
         continue;
       }
@@ -345,6 +364,69 @@
     });
   }
 
+  /**
+   * Asks the site's own chat list about the chats that were not confirmed; where it cannot say, the page list answers.
+   * It only reads, like recheck().
+   */
+  async function recheckWithSite(items) {
+    const seen = recheck(items);
+    if (!ABCM.siteList.supports()) return seen;
+    let found;
+    try { found = ABCM.siteList.lookUp(await ABCM.siteList.read({ fresh: true, budgetMs: ABCM.config.verify.budgetMs }), items); } catch (error) { ABCM.warn('the site list was not read', error); return seen; }
+    return seen.map((entry) => (found.get(entry.id) === 'not-confirmed' ? entry : { ...entry, result: found.get(entry.id), basis: 'site-list' }));
+  }
+
+  /** Shows a row again that was hidden because the site had accepted the change. */
+  function showRow(ids) {
+    for (const row of g.document.querySelectorAll('[data-abcm-retired]')) if (ids.has(row.getAttribute('data-abcm-retired'))) row.removeAttribute('data-abcm-retired');
+    ABCM.checkboxes.attachAll();
+  }
+
+  /**
+   * After a delete: looks the chats up in the site's own list. A chat the site called deleted but still lists becomes
+   * "not confirmed". The others stay as they are. summary.siteChecked is true only when
+   * nothing failed and the list shows that all of them are gone.
+   */
+  async function verifyDeleted(summary) {
+    const cfg = ABCM.config.verify;
+    const state = ABCM.state;
+    const targets = (summary.items || []).filter((item) => ['succeeded', 'unknown'].includes(item.status) && ABCM.siteList.listable(item.id, item.url));
+    if (summary.operation !== 'DELETE' || !targets.length || !ABCM.siteList.supports()) return summary;
+    state.clearStop();
+    state.setStatus('running');
+    try {
+      await waitUnlessStopped(cfg.waitMs);
+      const look = async () => (state.stopRequested ? null : ABCM.siteList.lookUp(await ABCM.siteList.read({ fresh: true, budgetMs: cfg.budgetMs }), targets));
+      const still = (result) => targets.filter((item) => item.status === 'succeeded' && result.get(item.id) === 'still-listed');
+      let found = await look();
+      if (found && still(found).length) {
+        await waitUnlessStopped(cfg.againMs); // the site's list can be a moment behind
+        found = await look();
+      }
+      if (!found) return summary;
+      const back = still(found);
+      for (const item of back) {
+        item.status = 'unknown';
+        item.reason = 'still-in-site-list';
+        item.evidence = '';
+        summary.succeeded -= 1;
+        summary.unknown.push({ id: item.id, title: item.title, reason: item.reason });
+        state.countFailure(item.reason);
+      }
+      if (back.length) showRow(new Set(back.map((item) => item.id)));
+      const at = new Date().toISOString();
+      applyObservations(summary, targets.filter((item) => found.get(item.id) !== 'not-confirmed').map((item) => ({ id: item.id, result: found.get(item.id), at, basis: 'site-list' })));
+      const deleted = summary.items.filter((item) => item.status === 'succeeded');
+      summary.siteChecked = deleted.length > 0 && !summary.unknown.length && !summary.failures.length && deleted.every((item) => found.get(item.id) === 'no-longer-listed');
+    } catch (error) {
+      ABCM.warn('the site list was not read after the delete', error);
+    } finally {
+      state.clearStop();
+      state.setStatus('ready');
+    }
+    return summary;
+  }
+
   /** Counts the chats that were not confirmed by what Check again saw. A chat is in exactly one group. */
   function observedCounts(summary) {
     const counts = { 'no-longer-listed': 0, 'still-listed': 0, 'not-confirmed': 0 };
@@ -381,19 +463,47 @@
     return summary;
   }
 
-  /** Puts archived chats back (ChatGPT only). Returns the ids that were restored and the ones that were not. */
-  async function undoArchive(ids) {
-    const api = ABCM.apiEngine;
+  /** One restore: waits its turn, waits and repeats after a 429, and gives up when Stop is pressed. */
+  async function restoreOne(id) {
+    const cfg = ABCM.config.api;
+    for (let attempt = 0, wait = cfg.throttleMs; ; attempt += 1) {
+      await waitUnlessStopped(wait);
+      if (ABCM.state.stopRequested) return false;
+      let outcome;
+      try { outcome = await ABCM.apiEngine.run('UNARCHIVE', id); } catch (_) { return false; }
+      if (outcome.reason !== 'api-rate-limited' || attempt >= cfg.rateLimitRetries) return !!outcome.ok;
+      wait = rateLimitWait(outcome, attempt);
+    }
+  }
+
+  /**
+   * Puts archived chats back (ChatGPT only). Returns the ids that were restored and the ones that were not;
+   * after Stop the chats that were not reached are among those.
+   */
+  async function undoArchive(ids, { onProgress } = {}) {
+    const state = ABCM.state;
     const restored = [];
     const failed = [];
-    if (!api.canUndoArchive()) return { restored, failed: [...ids] };
-    await api.prepare();
-    for (const id of ids) {
-      await ABCM.util.delay(ABCM.config.api.throttleMs);
-      let outcome;
-      try { outcome = await api.run('UNARCHIVE', id); } catch (_) { outcome = { ok: false }; }
-      if (outcome?.ok) restored.push(id); else failed.push(id);
+    if (!ABCM.apiEngine.canUndoArchive()) return { restored, failed: [...ids] };
+    const report = () => {
+      try { onProgress?.({ total: ids.length, done: restored.length + failed.length, failed: failed.length }); } catch (error) { ABCM.warn('progress callback failed', error); }
+    };
+    state.clearStop();
+    state.setStatus('running');
+    try {
+      report();
+      await ABCM.apiEngine.prepare();
+      for (const id of ids) {
+        const done = await restoreOne(id);
+        if (!done && state.stopRequested) break;
+        (done ? restored : failed).push(id);
+        report();
+      }
+    } finally {
+      state.clearStop();
+      state.setStatus('ready');
     }
+    failed.push(...ids.slice(restored.length + failed.length));
     // Rows hidden after the archive come back if the site still has them; the page list refreshes on reload.
     for (const id of restored) {
       try {
@@ -407,5 +517,5 @@
     return { restored, failed };
   }
 
-  ABCM.define('bulk', { run, resolveLive, preflight, findLiveAnchor, classify, recheck, applyObservations, applyRestored, observedCounts, undoArchive });
+  ABCM.define('bulk', { run, resolveLive, preflight, findLiveAnchor, classify, recheck, recheckWithSite, verifyDeleted, applyObservations, applyRestored, observedCounts, undoArchive });
 })(globalThis);

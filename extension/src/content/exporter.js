@@ -76,15 +76,7 @@
     const text = report ? buildReport(format, report, { siteName }) : build(format, items, { siteName });
     const name = report ? filename(format, siteId).replace('ai-chats-', 'ai-chats-report-') : filename(format, siteId);
     const blob = new g.Blob([text], { type: `${FORMATS[format].mime};charset=utf-8` });
-    const url = g.URL.createObjectURL(blob);
-    const link = g.document.createElement('a');
-    link.href = url;
-    link.download = name;
-    link.style.display = 'none';
-    g.document.body.appendChild(link);
-    link.click();
-    link.remove();
-    g.setTimeout(() => g.URL.revokeObjectURL(url), 2000);
+    ABCM.conversation.saveBlob(blob, name);
     return name;
   }
 

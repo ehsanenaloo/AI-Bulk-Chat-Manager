@@ -12,7 +12,7 @@
 */
 if (typeof importScripts === 'function') {
   // Service worker: pull in the shared modules. In Firefox the manifest lists them as background scripts.
-  importScripts('src/shared/namespace.js', 'src/shared/ext.js', 'src/shared/settings.js', 'src/shared/sites.js', 'src/shared/links.js', 'src/shared/nudge.js', 'src/shared/inject.js');
+  importScripts('src/shared/namespace.js', 'src/shared/ext.js', 'src/shared/settings.js', 'src/shared/sites.js', 'src/shared/links.js', 'src/shared/protect.js', 'src/shared/nudge.js', 'src/shared/inject.js');
 }
 
 (function (g) {
@@ -114,6 +114,12 @@ if (typeof importScripts === 'function') {
           .catch((error) => sendResponse({ ok: false, error: error.message }));
         return true;
       }
+      case 'ABCM_RESET_SETTINGS':
+        ABCM.settings.commitReset().then((settings) => sendResponse({ ok: true, settings })).catch((error) => sendResponse({ ok: false, error: error.message }));
+        return true;
+      case 'ABCM_PROTECT':
+        ABCM.protect.commit(message.change).then(() => sendResponse({ ok: true })).catch((error) => sendResponse({ ok: false, error: error.message }));
+        return true;
       case 'ABCM_SUPPORT_PING':
         refreshBadge();
         sendResponse({ ok: true });

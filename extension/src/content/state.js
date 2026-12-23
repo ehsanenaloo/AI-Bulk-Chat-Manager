@@ -58,7 +58,7 @@
         record.anchor.dataset.abcmId = id;
         record.href = record.anchor.getAttribute('href') || record.href;
         record.url = ABCM.dom.urlOf(record.anchor);
-        if (!record.title || meta.refreshTitle) record.title = ABCM.dom.titleOf(record.anchor) || record.title;
+        if (!record.title) record.title = ABCM.dom.titleOf(record.anchor) || record.title;
       }
       if (record.checkbox) { record.checkbox.checked = selected.has(id); ABCM.checkboxes?.paint(record.checkbox); }
       state.emit();
@@ -68,7 +68,7 @@
     unregister(id) {
       const key = String(id || '');
       const record = records.get(key);
-      if (record?.anchor) record.anchor.removeAttribute('data-abcm-id');
+      if (record?.anchor?.dataset.abcmId === key) record.anchor.removeAttribute('data-abcm-id'); // a reused row can carry another chat's stamp by now
       selected.delete(key);
       records.delete(key);
       if (state.lastChecked === key) state.lastChecked = null;
@@ -87,21 +87,25 @@
     /**
      * Reconciles the registry with the page. A record whose row node went stale is rebound when the
      * site re-rendered the same chat (selection survives); it is dropped only when the chat is gone.
+     * A row node the site reused for another chat is stale too, and is registered again as what it shows.
      */
     prune() {
       for (const [id, record] of Array.from(records)) {
-        if (record.anchor?.isConnected) continue;
+        if (state.isLive(record)) continue;
+        const old = record.anchor;
         const live = ABCM.bulk?.findLiveAnchor?.(id);
         if (live) ABCM.checkboxes.attach(live);
         else state.unregister(id);
+        if (old?.isConnected) ABCM.checkboxes.attach(old);
       }
     },
 
-    isLive: (record) => !!record?.anchor?.isConnected,
+    /** The record's row is on the page and still shows this chat. */
+    isLive: (record) => !!record?.anchor?.isConnected && ABCM.dom.showsChat(record.anchor, record),
 
-    /** Whether any registered record points at a row that is no longer on the page. */
+    /** Whether any registered record points at a row that left the page or shows another chat. */
     hasStaleRecord() {
-      for (const record of records.values()) if (!record.anchor?.isConnected) return true;
+      for (const record of records.values()) if (!state.isLive(record)) return true;
       return false;
     },
 
@@ -121,15 +125,44 @@
       return state.ordered().filter((record) => ABCM.dom.isVisible(record.anchor));
     },
 
+    /**
+     * Reads the titles of live records from their rows again: a site can name a new chat late, and the user can rename
+     * one. An empty title (a row being drawn or renamed) keeps the last one. Returns the records.
+     */
+    readTitles(list) {
+      const changed = list.filter((record) => {
+        const title = ABCM.dom.titleOf(record.anchor);
+        if (!title || title === record.title) return false;
+        record.title = title;
+        return true;
+      });
+      if (changed.length) ABCM.checkboxes.relabel(changed);
+      return list;
+    },
+
     // ── selection ──────────────────────────────────────────────────────────────────────────
     isSelected: (id) => selected.has(String(id)),
     selectedCount: () => selected.size,
 
-    setSelected(id, on) {
+    /**
+     * Whether the user locked this chat. A row known only by its title (Grok, when titles repeat or the list was not
+     * read) counts as protected when it could be a protected chat.
+     */
+    isProtected(id) {
+      const key = String(id || '');
+      if (!ABCM.protect.count()) return false;
+      if (!key.startsWith('t:')) return ABCM.protect.has(key);
+      const same = ABCM.apiEngine.idsForTitle(key.slice(2, key.lastIndexOf('#')));
+      return !same || same.some((other) => ABCM.protect.has(other));
+    },
+
+    setSelected(id, wanted) {
       const key = String(id || '');
       if (!key) return false;
+      const on = !!wanted && !state.isProtected(key);
       if (on) selected.add(key); else selected.delete(key);
-      const record = records.get(key);
+      const known = records.get(key);
+      const record = known && ABCM.dom.showsChat(known.anchor, known) ? known : null; // a reused row belongs to another chat
       if (record?.checkbox && record.checkbox.checked !== !!on) { record.checkbox.checked = !!on; ABCM.checkboxes?.paint(record.checkbox); }
       if (record?.anchor) {
         const row = ABCM.dom.rowOf(record.anchor) || record.anchor;
@@ -139,13 +172,19 @@
       return !!on;
     },
 
+    /** Takes protected chats out of the selection. */
+    dropProtected() {
+      Array.from(selected).forEach((id) => { if (state.isProtected(id)) state.setSelected(id, false); });
+      state.emit();
+    },
+
     toggle(id) {
       return state.setSelected(id, !selected.has(String(id)));
     },
 
     selectedRecords() {
       state.prune();
-      return state.ordered().filter((record) => selected.has(record.id));
+      return state.readTitles(state.ordered().filter((record) => selected.has(record.id)));
     },
 
     selectedItems() {
@@ -154,9 +193,7 @@
     },
 
     selectVisible() {
-      const list = state.visible();
-      list.forEach((record) => state.setSelected(record.id, true));
-      return list.length;
+      return state.visible().filter((record) => state.setSelected(record.id, true)).length;
     },
 
     clearSelection() {
@@ -171,23 +208,41 @@
       return list.length;
     },
 
-    /** Selects or clears every visible chat whose title or link contains `query`. Returns the number matched. */
+    /** Selects or clears every visible chat whose title contains `query`. The address is left out: "chat" or "app" is part of every address on some sites. Returns the number matched. */
     applyFilter(query, mode) {
       const needle = String(query || '').trim().toLowerCase();
       if (!needle) return 0;
       let matched = 0;
-      state.visible().forEach((record) => {
-        if (!`${record.title} ${record.href}`.toLowerCase().includes(needle)) return;
+      state.readTitles(state.visible()).forEach((record) => {
+        if (!String(record.title || '').toLowerCase().includes(needle)) return;
+        if (mode === 'select' && state.isProtected(record.id)) return;
         state.setSelected(record.id, mode === 'select');
         matched += 1;
       });
       return matched;
     },
 
+    /**
+     * Selects or clears every visible chat last active before `before`. times: a Map of chat id to milliseconds. A chat
+     * with no known time is left alone and counted in `undated`.
+     */
+    applyOlderThan(times, before, mode) {
+      const found = { matched: 0, undated: 0 };
+      state.visible().forEach((record) => {
+        if (mode === 'select' && state.isProtected(record.id)) return;
+        const at = times.get(record.id);
+        if (!at) { found.undated += 1; return; }
+        if (at >= before) return;
+        state.setSelected(record.id, mode === 'select');
+        found.matched += 1;
+      });
+      return found;
+    },
+
     /** Selects or clears the last `limit` visible chats (the oldest ones, as the list is newest-first). */
     applyOldest(limit, mode) {
       const n = Math.max(1, Math.min(500, Math.round(Number(limit)) || 10));
-      const target = state.visible().slice(-n);
+      const target = state.visible().filter((record) => mode !== 'select' || !state.isProtected(record.id)).slice(-n);
       target.forEach((record) => state.setSelected(record.id, mode === 'select'));
       return target.length;
     },

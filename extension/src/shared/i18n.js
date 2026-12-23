@@ -58,7 +58,7 @@
       if (!response.ok) throw new Error(`locale ${code}: HTTP ${response.status}`);
       return response.json();
     }
-    const reply = await ABCM.ext.sendMessage({ type: 'ABCM_GET_LOCALE', lang: code });
+    const reply = await ABCM.ext.ask({ type: 'ABCM_GET_LOCALE', lang: code });
     if (!reply?.ok) throw new Error(reply?.error || `locale ${code} unavailable`);
     return reply.catalog;
   }
@@ -69,8 +69,7 @@
       const catalog = await fetchCatalog(code);
       catalogs.set(code, catalog && typeof catalog === 'object' ? catalog : {});
     } catch (error) {
-      ABCM.warn('could not load locale', code, error);
-      catalogs.set(code, {});
+      ABCM.warn('could not load locale', code, error); // not kept, so the next init() asks again
     }
     return catalogs.get(code);
   }
@@ -83,6 +82,9 @@
     use(code);
     return code;
   }
+
+  /** Whether there is any text to show; without it the panel would show the names of the keys. */
+  const loaded = () => catalogs.has(lang) || catalogs.has(FALLBACK);
 
   function use(code) {
     lang = LANGUAGES.some((l) => l.code === code) ? code : FALLBACK;
@@ -144,6 +146,7 @@
     FALLBACK,
     resolveLanguage,
     init,
+    loaded,
     use,
     t,
     dir,

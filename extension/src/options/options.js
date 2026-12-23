@@ -18,6 +18,8 @@
     $('sw-thinking').setAttribute('aria-checked', String(s.exportThinking));
     $('sw-metadata').setAttribute('aria-checked', String(s.exportMetadata));
     $('sw-source').setAttribute('aria-checked', String(s.exportSourceUrl));
+    $('protected-count').textContent = t('panel.protectedN', { count: ABCM.protect.total() });
+    $('protected-clear').disabled = ABCM.protect.total() === 0;
     const sync = (selector, value) => g.document.querySelectorAll(selector).forEach((b) => {
       b.setAttribute('aria-checked', String(b.dataset.value === value));
       b.tabIndex = b.dataset.value === value ? 0 : -1; // roving tabindex
@@ -47,14 +49,17 @@
     } catch (_) { return ''; }
   }
 
+  /** Saves a change and shows what is stored now: the old value again when the change could not be saved. */
+  async function save(patch) {
+    try { await ABCM.settings.save(patch); } catch (_) { say(t('options.saveFailed')); }
+    paint();
+  }
+
   /** A radio group: click or arrow keys choose; only the chosen option is in the Tab order. */
   function bindRadioGroup(id, key) {
     const group = $(id);
     const buttons = () => Array.from(group.querySelectorAll('button[data-value]'));
-    const choose = async (button) => {
-      await ABCM.settings.save({ [key]: button.dataset.value });
-      paint();
-    };
+    const choose = (button) => save({ [key]: button.dataset.value });
     group.addEventListener('click', (event) => {
       const button = event.target.closest('button[data-value]');
       if (button) choose(button);
@@ -75,10 +80,7 @@
   }
 
   function bindSwitch(id, key) {
-    $(id).addEventListener('click', async () => {
-      await ABCM.settings.save({ [key]: !ABCM.settings.get()[key] });
-      paint();
-    });
+    $(id).addEventListener('click', () => save({ [key]: !ABCM.settings.get()[key] }));
   }
 
   function diagnostics() {
@@ -115,13 +117,15 @@
   }
 
   async function main() {
+    await ABCM.protect.load().catch(() => {});
+    ABCM.protect.onChange(paint);
     await ABCM.page.init({ onChange: paint });
     $('version').textContent = `v${ABCM.version}`;
     fillLanguages();
     paint();
 
-    $('language').addEventListener('change', async () => { await ABCM.settings.save({ language: $('language').value }); });
-    $('threshold').addEventListener('change', async () => { await ABCM.settings.save({ confirmThreshold: $('threshold').value }); paint(); });
+    $('language').addEventListener('change', () => save({ language: $('language').value }));
+    $('threshold').addEventListener('change', () => save({ confirmThreshold: $('threshold').value }));
     bindRadioGroup('theme', 'theme');
     bindRadioGroup('accent', 'accent');
     bindSwitch('sw-fast', 'fastMode');
@@ -146,10 +150,14 @@
     $('copy-diagnostics').addEventListener('click', async () => {
       try { await g.navigator.clipboard.writeText(diagnostics()); say(t('options.diagnosticsCopied')); } catch (_) { say(t('result.copyFailed')); }
     });
+    $('protected-clear').addEventListener('click', async () => {
+      if (!g.confirm(t('options.protectedConfirm', { count: ABCM.protect.total() }))) return;
+      try { await ABCM.protect.save({ clear: true }); } catch (_) { say(t('toast.protectFailed')); }
+      paint();
+    });
     $('reset').addEventListener('click', async () => {
       if (!g.confirm(t('options.resetConfirm'))) return;
-      await ABCM.ext.storageRemove([ABCM.settings.KEY]);
-      await ABCM.settings.load();
+      try { await ABCM.settings.reset(); } catch (_) { say(t('options.saveFailed')); return; }
       await ABCM.i18n.init('auto');
       ABCM.page.applyAppearance();
       ABCM.i18n.translateTree(g.document);

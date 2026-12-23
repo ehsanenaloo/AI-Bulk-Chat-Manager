@@ -6,13 +6,14 @@
 */
 
 :host {
-  all: initial;
-  position: fixed;
-  inset: 0;
-  z-index: 2147483000;
-  pointer-events: none;
-  font: 400 var(--text-md)/1.45 var(--font);
-  color: var(--text);
+  /* The site's own rules for this element win over normal rules here (Kimi gives every element a font), so these are important. */
+  all: initial !important;
+  position: fixed !important;
+  inset: 0 !important;
+  z-index: 2147483000 !important;
+  pointer-events: none !important;
+  font: 400 var(--text-md)/1.45 var(--font) !important;
+  color: var(--text) !important;
 }
 :host([dir="rtl"]) { direction: rtl; }
 :host > * { pointer-events: auto; }
@@ -76,6 +77,8 @@
 .quick .btn { flex: 1 1 auto; padding: 0 10px; }
 
 .load-row { margin-top: 8px; }
+.protect-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.protect-row .btn { flex: 1 1 auto; justify-content: center; }
 .convo { padding-block-end: 12px; margin-block-end: 4px; border-block-end: 1px solid var(--line); }
 .convo-row { display: flex; gap: 8px; margin-top: 8px; }
 .convo-row .fmt { flex: 1; min-width: 0; }
@@ -133,6 +136,9 @@
 .footer { display: flex; gap: 6px; padding: 10px 14px 14px; border-top: 1px solid var(--line); background: var(--surface); }
 .footer .btn { flex: 1; min-width: 0; white-space: normal; text-align: center; }
 .footer .btn-delete { flex: 1.5; }
+/* Three labels that are long in some languages: a button moves to the next row, its text never breaks. */
+.footer-result { flex-wrap: wrap; }
+.footer-result .btn { flex: 1 1 auto; padding: 0 10px; white-space: nowrap; }
 .menu-wrap { position: relative; flex: 1; display: flex; }
 .menu-wrap .btn { flex: 1; }
 .menu {
@@ -169,6 +175,7 @@
 .chat-list li { padding: 0; }
 .chat-pick { display: flex; align-items: center; gap: 8px; padding: 7px 10px; cursor: pointer; min-width: 0; }
 .chat-pick input { margin: 0; flex: none; width: 15px; height: 15px; accent-color: var(--danger); }
+.dialog:not(.is-danger) .chat-pick input { accent-color: var(--accent); }
 .chat-pick span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .observed { margin: 10px 0 0; padding: 0; list-style: none; display: grid; gap: 4px; font-size: 13px; }
 .fail-observed { font-size: 12px; font-weight: 600; margin-top: 2px; }
@@ -176,6 +183,11 @@
 .dialog .input { margin-top: 12px; }
 .ack { display: flex; align-items: flex-start; gap: 10px; margin-top: 14px; padding: 10px 12px; border-radius: var(--radius); background: var(--danger-soft); border: 1px solid var(--danger-line); font-size: var(--text-sm); font-weight: 600; cursor: pointer; }
 .ack input { margin: 2px 0 0; width: 16px; height: 16px; accent-color: var(--danger); flex: none; }
+.backup { margin-top: 14px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); }
+.backup label { display: flex; align-items: flex-start; gap: 10px; font-size: var(--text-sm); font-weight: 600; cursor: pointer; }
+.backup input { margin: 2px 0 0; width: 16px; height: 16px; accent-color: var(--accent); flex: none; }
+.dialog .backup p { margin: 4px 0 0; padding-inline-start: 26px; font-size: var(--text-sm); }
+.dialog .backup-ready { overflow-wrap: anywhere; color: var(--text); font-weight: 600; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 20px 20px; }
 
 /* ── toast + launcher ────────────────────────────────────────────────────────────────────── */

@@ -6,6 +6,37 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+## [9.3.0] - 2026-12-22
+
+### Added
+
+- Save the text of your chats in a ZIP before you delete them. A chat that is not saved in full is not deleted.
+- Protect the chats you want to keep, so they cannot be ticked, deleted or archived.
+- Select chats you have not used for a number of days, on six sites.
+- After a delete, the extension checks the site's own chat list on six sites and tells you if a chat is still there.
+
+### Changed
+
+- Long chat lists get their checkboxes much faster.
+- **Undo archive** shows its progress, can be stopped, and waits when the site asks to slow down.
+- The result card explains more errors in plain words.
+- Large Word and ZIP exports need much less memory.
+
+### Fixed
+
+- Gemini: delete and export now work on the right account when more than one Google account is signed in.
+- Chats can be found, ticked and deleted again on sites that changed their pages.
+- A chat is left alone when you untick it during a run, or when the site changes its row to another chat.
+- A deleted chat is no longer reported as failed or not confirmed when the site is slow.
+- A run no longer hangs, and Stop works, when a site starts to answer and does not finish.
+- **Load all older chats** no longer stops early or slows the site down.
+- Select by title looks only at titles, and a renamed chat is shown with its present name.
+- With Fast mode off, "Delete from project" in a site's menu is no longer taken for Delete in some languages.
+- The panel opens in the right place, and no longer stays closed or without its texts when the browser is slow.
+- The buttons of the result card fit in every language, and **Retry failed** appears only when there is something to retry.
+- Fast mode stays off when you change another setting after an update from an old version.
+- A setting that could not be saved goes back to its old value, and **Reset settings** brings back every default.
+
 ## [9.2.1] - 2026-11-15
 
 ### Fixed
@@ -159,7 +190,8 @@ These versions were published without a changelog. The last one, 8.10.6, was a p
 - New 16, 48 and 128 pixel icons.
 - The MIT license.
 
-[Unreleased]: https://github.com/ehsanenaloo/AI-Bulk-Chat-Manager/compare/v9.2.1...HEAD
+[Unreleased]: https://github.com/ehsanenaloo/AI-Bulk-Chat-Manager/compare/v9.3.0...HEAD
+[9.3.0]: https://github.com/ehsanenaloo/AI-Bulk-Chat-Manager/compare/v9.2.1...v9.3.0
 [9.2.1]: https://github.com/ehsanenaloo/AI-Bulk-Chat-Manager/compare/v9.2.0...v9.2.1
 [9.2.0]: https://github.com/ehsanenaloo/AI-Bulk-Chat-Manager/compare/v9.1.1...v9.2.0
 [9.1.1]: https://github.com/ehsanenaloo/AI-Bulk-Chat-Manager/compare/v9.1.0...v9.1.1

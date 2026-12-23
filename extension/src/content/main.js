@@ -8,6 +8,16 @@
   let markReady;
   ABCM.ready = new Promise((resolve) => { markReady = resolve; });
 
+  /** Shows the launcher button. On a very busy computer its styles may not arrive at first, so it is tried again later. */
+  async function showLauncher(waits = [5000, 20000, 60000]) {
+    for (let i = 0; ; i += 1) {
+      try { await ABCM.panel.syncLauncher(); return; } catch (error) {
+        if (i >= waits.length || !ABCM.isAlive()) { ABCM.warn('the launcher button could not be shown', error); return; }
+      }
+      await ABCM.util.delay(waits[i]);
+    }
+  }
+
   async function boot() {
     if (!ABCM.sites.current()) { markReady(); return; } // not a supported page
     if (ABCM.replacedStaleInstance) ABCM.checkboxes.cleanupLeftovers();
@@ -16,6 +26,7 @@
     ABCM.bridge.install();
 
     try { await ABCM.settings.load(); } catch (error) { ABCM.warn('settings unavailable, using defaults', error); }
+    try { await ABCM.protect.load(); } catch (error) { ABCM.warn('protected chats unavailable', error); }
     try { await ABCM.i18n.init(ABCM.settings.get().language); } catch (error) { ABCM.warn('language unavailable, using English', error); }
 
     ABCM.settings.onChange(async (now, before) => {
@@ -33,8 +44,10 @@
       }
     });
 
+    ABCM.protect.onChange(() => ABCM.checkboxes.refreshProtected());
+
     markReady(); // settings and language are in place: the panel can open with the right language and theme
-    ABCM.panel.syncLauncher().catch(() => {});
+    showLauncher();
     // Lets the worker refresh the monthly support badge at a moment the extension is in use.
     ABCM.ext.sendMessage({ type: 'ABCM_SUPPORT_PING' }).catch(() => {});
   }

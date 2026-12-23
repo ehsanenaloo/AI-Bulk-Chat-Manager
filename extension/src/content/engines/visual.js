@@ -22,11 +22,14 @@
   const util = () => ABCM.util;
   const norm = (value) => util().normalize(value);
 
-  /** The menu words for an operation. A site can accept other items for it (Grok: its Archive is the delete). */
-  const labelsFor = (operation) => {
+  /**
+   * The menu words for an operation, in groups. A site can accept other items for it (Grok: its Archive is the
+   * delete); the operation's own words come first and win over the others.
+   */
+  const labelGroups = (operation) => {
     const key = operation === 'DELETE' ? 'delete' : 'archive';
     const groups = ABCM.sites.current()?.menuLabels?.[key] || [key];
-    return groups.flatMap((group) => cfg().labels[group]).map(norm);
+    return groups.map((group) => cfg().labels[group].map(norm).filter(Boolean));
   };
   const isVisible = (el, fast = false) => ABCM.dom.isVisible(el, { fast });
 
@@ -40,7 +43,8 @@
    * Dialogs that are open, including one that is still fading in: some sites (Qwen) keep a new dialog at opacity 0
    * for a while, and its buttons already work.
    */
-  const openDialogs = () => Array.from(g.document.querySelectorAll(cfg().selectors.dialog)).filter((el) => {
+  const dialogSelector = () => [cfg().selectors.dialog, ABCM.sites.current()?.dialog].filter(Boolean).join(', ');
+  const openDialogs = () => Array.from(g.document.querySelectorAll(dialogSelector())).filter((el) => {
     if (!el.isConnected || el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
     const style = g.getComputedStyle(el);
     if (style.display === 'none' || style.visibility === 'hidden') return false;
@@ -62,16 +66,11 @@
     return fresh.length === 1 ? fresh[0] : null;
   }
 
-  /**
-   * How well an element's text, aria-label and test id match the operation's words.
-   * 0 means no match. Exact matches outrank partial ones so "Delete" beats "Delete forever from project".
-   */
-  function labelScore(el, operation) {
-    const text = norm(`${el.textContent || ''} ${el.getAttribute?.('aria-label') || ''} ${el.getAttribute?.('data-testid') || ''}`);
+  /** How well one piece of text matches a list of words: 3 exact, 2 at the start, 1 inside, 0 not at all. */
+  function textScore(text, labels) {
     if (!text) return 0;
     let best = 0;
-    for (const label of labelsFor(operation)) {
-      if (!label) continue;
+    for (const label of labels) {
       // Short Latin labels (for example Turkish "sil") must match as a whole word, or they hit unrelated text.
       const wholeWordOnly = label.length < 4 && /^[ -~]+$/.test(label);
       if (text === label) best = Math.max(best, 3);
@@ -80,6 +79,34 @@
       else if (text.includes(label)) best = Math.max(best, 1);
     }
     return best;
+  }
+
+  const TEST_ID_SCORE = 2.5; // the site's own name for the item says more than words that only start like it
+
+  /**
+   * How well an element's text, aria-label and test id match the operation's words. 0 means no match. Each is
+   * read alone: joined, an exact "Delete" with a test id would look no better than "Delete from project".
+   */
+  function labelScore(el, operation) {
+    const text = norm(el.textContent);
+    const aria = norm(el.getAttribute?.('aria-label'));
+    const idWords = norm(String(el.getAttribute?.('data-testid') || '').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[^\p{L}\p{N}]+/gu, ' ')).split(' ');
+    let best = 0;
+    labelGroups(operation).forEach((labels, rank) => {
+      const score = Math.max(textScore(text, labels), textScore(aria, labels), labels.some((label) => idWords.includes(label)) ? TEST_ID_SCORE : 0);
+      if (score) best = Math.max(best, score - rank * 0.1);
+    });
+    return best;
+  }
+
+  /**
+   * The best of [{ el, score }], or null when two separate elements match equally well: nothing says which one
+   * is right, so none is clicked. An element and the one around it count as one.
+   */
+  function pickBest(entries) {
+    const top = Math.max(0, ...entries.map((entry) => entry.score));
+    const best = entries.filter((entry) => entry.score === top && top > 0).map((entry) => entry.el);
+    return best.length && best.every((el) => best[0].contains(el) || el.contains(best[0])) ? best[0] : null;
   }
 
   // ── the row's "..." button ───────────────────────────────────────────────────────────────
@@ -171,10 +198,9 @@
     if (!menu?.querySelectorAll) return null;
     const matches = Array.from(menu.querySelectorAll(cfg().selectors.menuItem))
       .filter((item) => item.isConnected && isVisible(item, true) && item.getAttribute?.('aria-disabled') !== 'true')
-      .map((item) => ({ item, score: labelScore(item, operation) }))
-      .filter((entry) => entry.score > 0)
-      .sort((a, b) => b.score - a.score);
-    if (matches.length) return matches[0].item;
+      .map((el) => ({ el, score: labelScore(el, operation) }))
+      .filter((entry) => entry.score > 0);
+    if (matches.length) return pickBest(matches);
     for (const selector of cfg().selectors.itemFallbacks[operation === 'DELETE' ? 'delete' : 'archive']) {
       const el = menu.querySelector(selector);
       if (el?.isConnected && isVisible(el, true)) return el;
@@ -216,10 +242,13 @@
     }, { root: g.document, timeout: timeout || cfg().timeouts.elementWaitShort, pollMs: strategy === 'aggressive' ? 90 : 140 });
   }
 
+  /** Asked right before every click that acts on a chat: the row the record points at must still show that chat. */
+  const holds = (record) => !record || ABCM.dom.showsChat(record.anchor, record);
+
   /** Whether the chat is still listed: its own row, or a re-rendered row carrying the same id. */
   function rowStillListed(record) {
     const anchor = record?.anchor;
-    if (anchor?.isConnected && isVisible(anchor, true)) return true;
+    if (anchor?.isConnected && holds(record) && isVisible(anchor, true)) return true;
     const live = record?.id ? ABCM.bulk?.findLiveAnchor?.(record.id) : null;
     return !!(live && live !== anchor && live.isConnected && isVisible(live, true));
   }
@@ -230,14 +259,21 @@
    * Waits until the chat has been absent for a short, unbroken stretch. A node swapped by the site's
    * re-render, or hidden for a moment, is not a deletion: the chat's id must be absent as well.
    */
-  async function waitForRowGone(record, timeout) {
+  async function waitForRowGone(record, timeout, giveUp = () => false) {
     let goneSince = 0;
-    const gone = await util().waitForCondition(() => {
-      if (rowStillListed(record)) { goneSince = 0; return null; }
+    const result = await util().waitForCondition(() => {
+      if (rowStillListed(record)) { goneSince = 0; return giveUp() ? 'listed' : null; }
       goneSince = goneSince || Date.now();
-      return Date.now() - goneSince >= ROW_GONE_STABLE_MS ? true : null;
+      return Date.now() - goneSince >= ROW_GONE_STABLE_MS ? 'gone' : null;
     }, { timeout, pollMs: 60 });
-    return !!gone;
+    return result === 'gone';
+  }
+
+  /** The wait after the action was sent to the site. It is long, so Stop cuts it back to the normal wait. */
+  function waitForActionDone(record) {
+    const { rowGone, rowGoneAfterAction } = cfg().timeouts;
+    const started = Date.now();
+    return waitForRowGone(record, rowGoneAfterAction, () => ABCM.state.stopRequested && Date.now() - started >= rowGone);
   }
 
   /**
@@ -252,12 +288,19 @@
     ABCM.dom.dispatchHover(row);
     ABCM.dom.dispatchHover(anchor);
     await util().delay(strategy === 'aggressive' ? 140 : cfg().delays.short);
-    const wanted = operation === 'DELETE' ? 'delete' : 'archive';
+    const wanted = operation === 'DELETE' ? /^delete\b/i : /^archive\b/i;
+    // Labels can hold the chat's title ("Star How to delete a branch"), so the word must come first, and not from the title.
+    const title = String(record.title || '').trim().toLowerCase();
+    const named = (el) => {
+      const label = (el.getAttribute('aria-label') || '').trim();
+      return wanted.test(label) && !(title && label.toLowerCase().startsWith(title));
+    };
     const button = await util().waitForCondition(() => Array.from(row.querySelectorAll('button[aria-label], [role="button"][aria-label]'))
       // A menu trigger is not a direct action, even when its label holds the chat title ("Actions for <title>").
-      .find((el) => !el.hasAttribute('aria-haspopup') && (el.getAttribute('aria-label') || '').toLowerCase().includes(wanted) && isVisible(el, true)) || null,
+      .find((el) => !el.hasAttribute('aria-haspopup') && named(el) && isVisible(el, true)) || null,
     { root: row, timeout: strategy === 'aggressive' ? 700 : 450, pollMs: 90 });
     if (!button) return { ok: false, reason: 'direct-action-not-available' };
+    if (!holds(record)) return { ok: false, reason: 'stale-target' };
     const dialogsBefore = snapshotDialogs();
     await activate(button, { aggressive: strategy !== 'primary' });
     await util().delay(cfg().delays.medium);
@@ -277,6 +320,7 @@
     await util().delay(strategy === 'aggressive' ? 70 : cfg().delays.short);
     const button = resolveMenuButton(record, strategy);
     if (!button) return { ok: false, reason: 'menu-button-not-found' };
+    if (!holds(record)) return { ok: false, reason: 'stale-target' };
     const before = snapshotMenus();
     await activate(button, { aggressive: strategy !== 'primary' });
     await util().delay(strategy === 'aggressive' ? cfg().delays.long : cfg().delays.medium);
@@ -299,7 +343,7 @@
   async function confirmAction(operation, strategy = 'primary', record = null, dialogsBefore = null) {
     if (operation !== 'DELETE') {
       // Without a row to watch there is nothing to confirm against.
-      if (record && await waitForRowGone(record, cfg().timeouts.rowGone)) return { ok: true, verified: true };
+      if (record && await waitForActionDone(record)) return { ok: true, verified: true };
       ABCM.state.diagnostics.unverifiedArchives = (ABCM.state.diagnostics.unverifiedArchives || 0) + 1;
       return { ok: false, unknown: true, reason: 'archive-unverified' };
     }
@@ -311,6 +355,7 @@
       if (record && await waitForRowGone(record, cfg().timeouts.rowGone)) return { ok: true, verified: true };
       return { ok: false, reason: 'confirm-not-found' };
     }
+    if (!holds(record)) return { ok: false, reason: 'stale-target' };
     await activate(found.button, { aggressive: strategy !== 'primary' });
     await util().delay(cfg().delays.medium);
     // Only the dialog that was clicked counts: an unrelated dialog staying open says nothing about ours.
@@ -330,7 +375,7 @@
     if (!closed) return { ok: false, unknown: true, reason: 'confirm-not-completed' };
     // A closed dialog is not proof of deletion (it may have been cancelled): the row must be gone too.
     // The confirm was clicked, so the site may still be working: the outcome is unknown, not a clean failure.
-    if (record && !(await waitForRowGone(record, cfg().timeouts.rowGone))) return { ok: false, unknown: true, reason: 'delete-unconfirmed' };
+    if (record && !(await waitForActionDone(record))) return { ok: false, unknown: true, reason: 'delete-unconfirmed' };
     return { ok: true, verified: true };
   }
 
@@ -365,6 +410,7 @@
       menuButton = buttons[buttons.length - 1] || null; // the actions button is usually the last one
     }
     if (!menuButton) return { ok: false, reason: 'menu-button-not-found' };
+    if (!holds(record)) return { ok: false, reason: 'stale-target' };
     menuButton.focus?.();
     const menusBefore = new Set(Array.from(g.document.querySelectorAll('[role="menu"], .mat-mdc-menu-panel, .cdk-overlay-pane')).filter(visible));
     const dialogsBefore = new Set(Array.from(g.document.querySelectorAll('[role="dialog"], [role="alertdialog"], mat-dialog-container, .cdk-dialog-container, .mat-mdc-dialog-container')).filter(visible));
@@ -373,10 +419,8 @@
     // Only the menu this click opened, and only when exactly one new menu offers Delete.
     const MENUS = '[role="menu"], .mat-mdc-menu-panel, .cdk-overlay-pane';
     const DIALOGS = '[role="dialog"], [role="alertdialog"], mat-dialog-container, .cdk-dialog-container, .mat-mdc-dialog-container';
-    const bestOf = (root, selector) => Array.from(root.querySelectorAll(selector))
-      .map((el) => ({ el, score: visible(el) ? labelScore(el, 'DELETE') : 0 }))
-      .filter((entry) => entry.score > 0)
-      .sort((a, b) => b.score - a.score)[0]?.el || null;
+    const bestOf = (root, selector) => pickBest(Array.from(root.querySelectorAll(selector))
+      .map((el) => ({ el, score: visible(el) ? labelScore(el, 'DELETE') : 0 })));
     const fresh = (selector, before) => innermost(Array.from(g.document.querySelectorAll(selector)).filter((el) => visible(el) && !before.has(el)));
 
     const hit = await util().waitForCondition(() => {
@@ -384,6 +428,7 @@
       return hits.length === 1 ? hits[0] : null;
     }, { timeout: 3000, pollMs: 70 });
     if (!hit) return { ok: false, reason: fresh(MENUS, menusBefore).length ? 'operation-item-not-found' : 'menu-not-opened' };
+    if (!holds(record)) return { ok: false, reason: 'stale-target' };
     fire(hit.item, ['pointerdown', 'mousedown', 'mouseup', 'pointerup', 'click']);
 
     // The confirmation dialog is a Material dialog: click its Delete button, never Cancel.
@@ -392,11 +437,12 @@
       return hits.length === 1 ? hits[0] : null;
     }, { timeout: 1800, pollMs: 70 });
     if (confirm) {
+      if (!holds(record)) return { ok: false, reason: 'stale-target' };
       confirm.focus?.();
       fire(confirm, ['pointerdown', 'mousedown', 'mouseup', 'pointerup', 'click']);
     }
 
-    const gone = await waitForRowGone(record, 2200);
+    const gone = await (confirm ? waitForActionDone(record) : waitForRowGone(record, 2200));
     if (gone) return { ok: true, verified: true, via: 'dom' };
     return confirm ? { ok: false, unknown: true, reason: 'delete-unconfirmed' } : { ok: false, reason: 'confirm-not-found' };
   }
@@ -414,6 +460,7 @@
     if (!opened.ok) return opened;
     const item = await resolveMenuItem(operation, opened.menu, strategy);
     if (!item) return { ok: false, reason: 'operation-item-not-found' };
+    if (!holds(record)) return { ok: false, reason: 'stale-target' };
     const dialogsBefore = snapshotDialogs();
     const triggered = await triggerOperation(operation, opened.menu, strategy, item);
     if (!triggered.ok) return triggered;

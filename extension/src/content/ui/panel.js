@@ -32,11 +32,11 @@
 
   const ui = {
     host: null, shadow: null, refs: {}, view: 'select', collapsed: false, summary: null,
-    dialog: null, systemTheme: null, toastTimer: null, built: false, loading: false
+    dialog: null, backup: false, systemTheme: null, toastTimer: null, built: false, loading: false
   };
 
   async function loadStyles() {
-    const reply = await ABCM.ext.sendMessage({ type: 'ABCM_GET_ASSET', names: ['tokens', 'components', 'panel'] });
+    const reply = await ABCM.ext.ask({ type: 'ABCM_GET_ASSET', names: ['tokens', 'components', 'panel'] });
     if (!reply?.ok) throw new Error(reply?.error || 'styles unavailable');
     return reply.css;
   }
@@ -98,11 +98,14 @@
       drag = null;
       head.classList.remove('is-dragging');
       try { head.releasePointerCapture(event.pointerId); } catch (_) { /* already released */ }
+      // A hidden panel reports a 0x0 box at 0,0; saving that would reopen the panel in the top-left corner.
       const rect = ui.refs.panel.getBoundingClientRect();
+      if (ui.refs.panel.hidden || !rect.width || !rect.height) return;
       ABCM.settings.save({ panelPosition: { x: rect.left, y: rect.top } }).catch(() => {});
     };
     head.addEventListener('pointerup', end);
     head.addEventListener('pointercancel', end);
+    head.addEventListener('lostpointercapture', end);
   }
 
   // ── rendering ────────────────────────────────────────────────────────────────────────────
@@ -119,6 +122,7 @@
   }
 
   function toast(message) {
+    if (!ui.built) return; // a click on a row can come before the panel is there
     announce(message);
     ui.refs.toastHost.replaceChildren(h('div', { class: 'toast', 'aria-hidden': 'true', text: message }));
     g.clearTimeout(ui.toastTimer);
@@ -160,6 +164,12 @@
     r.hint.hidden = shown === 0;
 
     const none = selected === 0;
+    const locked = ABCM.protect.count();
+    r.protect.hidden = !!site?.idFromTitle; // these sites give a chat no id to remember
+    r.protect.disabled = none;
+    r.protectedList.hidden = !locked;
+    r.protectedLabel.textContent = t('panel.protectedN', { count: locked });
+    r.rowAge.hidden = !ABCM.siteList.supports();
     r.archive.hidden = !site?.archive;
     r.archive.disabled = none;
     r.delete.disabled = none;
@@ -301,8 +311,20 @@
     toast(t('toast.exported', { count: items.length, format: t(`export.${format}`) }));
   }
 
+  /** Codes that say the same to the user as another reason. */
+  const SAME_REASON = {
+    'api-id-changed': 'stale-target',
+    'api-no-site-id': 'conversation-id-missing',
+    'api-unsupported': 'operation-failed',
+    'perplexity-not-listed': 'conversation-detached',
+    'gemini-no-token': 'api-auth-failed',
+    'deepseek-no-token': 'api-auth-failed',
+    'direct-action-not-available': 'menu-item-not-found'
+  };
+
   function reasonText(reason) {
-    const raw = String(reason || 'operation-failed');
+    const code = String(reason || 'operation-failed');
+    const raw = SAME_REASON[code] || code;
     const http = raw.match(/^api-http-(\d+)$/);
     if (http) return t('reason.api-http', { code: http[1] });
     const key = `reason.${raw}`;
@@ -363,11 +385,15 @@
     r.resultHead.className = `result-head ${good ? 'ok' : 'warn'}`;
     r.resultIcon.replaceChildren(icon(good ? 'checkCircle' : 'alert', 'result-icon'));
     r.resultTitle.textContent = summaryTitle(summary);
+    // A chat that was unticked during the run is a failure too, but there is nothing left to retry. A failure
+    // without an id stands for the whole run, whose chats are still ticked.
+    const retryable = summary.failures.some((item) => (item.id ? ABCM.state.isSelected(item.id) : ABCM.state.selectedCount() > 0));
     const checked = (summary.items || []).filter((item) => item.status === 'unknown' && item.observation);
-    const untrusted = checked.some((item) => item.observation.basis !== 'page-list');
-    r.resultSub.textContent = summary.stopped ? t('result.stoppedHint')
+    const untrusted = checked.some((item) => !['page-list', 'site-list'].includes(item.observation.basis));
+    const detail = summary.stopped ? t('result.stoppedHint')
       : checked.length ? `${t('result.observedHint')}${untrusted ? ` ${t('result.observedUntrusted')}` : ''}`
-        : (summary.unknown || []).length ? t('result.unknownHint') : failed ? t('result.failedHint') : archiveUndoHint(summary);
+        : (summary.unknown || []).length ? t('result.unknownHint') : retryable ? t('result.failedHint') : failed ? '' : archiveUndoHint(summary);
+    r.resultSub.textContent = [summary.note, summary.siteChecked ? t('result.siteChecked') : '', detail].filter(Boolean).join(' ');
     r.resultSub.hidden = !r.resultSub.textContent;
     const observedOf = new Map((summary.items || []).filter((item) => item.observation).map((item) => [item.id, item.observation.result]));
     r.failList.replaceChildren(...problems.map((item) => h('li', {},
@@ -379,7 +405,7 @@
     r.observed.replaceChildren(...lines);
     r.observed.hidden = !lines.length;
     r.failList.hidden = !failed;
-    r.retry.hidden = !summary.failures.length || summary.operation === 'EXPORT'; // only confirmed failures are retried; unconfirmed chats are deselected
+    r.retry.hidden = !retryable || summary.operation === 'EXPORT'; // only confirmed failures are retried; unconfirmed chats are deselected
     r.copyReport.hidden = !failed;
     const hasItems = (summary.items || []).length > 0;
     r.reportJson.hidden = !hasItems;
@@ -401,11 +427,19 @@
     toast(t('toast.exported', { count: summary.items.length, format: t(`export.${format}`) }));
   }
 
-  /** Looks at the page list again for chats that were not confirmed. Reads only: no request, no selection change. */
-  function recheckUnknown() {
+  /** Looks for the chats that were not confirmed in the site's list and on the page. It only reads and changes no selection. */
+  async function recheckUnknown() {
     const summary = ui.summary;
-    if (!summary?.unknown?.length) return;
-    ABCM.bulk.applyObservations(summary, ABCM.bulk.recheck(summary.unknown));
+    if (!summary?.unknown?.length || ui.refs.recheck.disabled) return;
+    ui.refs.recheck.disabled = true;
+    let seen;
+    try {
+      seen = await ABCM.bulk.recheckWithSite(summary.items.filter((item) => item.status === 'unknown'));
+    } finally {
+      ui.refs.recheck.disabled = false;
+    }
+    if (ui.summary !== summary || ui.view !== 'result') return; // the card was closed meanwhile
+    ABCM.bulk.applyObservations(summary, seen);
     const counts = summary.observed;
     showResult(summary);
     toast(t('result.recheckDone', { gone: counts['no-longer-listed'], listed: counts['still-listed'], unconfirmed: counts['not-confirmed'] }));
@@ -415,8 +449,14 @@
     const summary = ui.summary;
     const ids = (summary?.items || []).filter((item) => item.status === 'succeeded').map((item) => item.id);
     if (!ids.length) return;
-    ui.refs.undo.disabled = true;
-    const result = await ABCM.bulk.undoArchive(ids);
+    const onProgress = showRunning(t('running.restoring'));
+    let result;
+    try {
+      result = await ABCM.bulk.undoArchive(ids, { onProgress });
+    } catch (error) {
+      ABCM.warn('undo archive failed', error);
+      result = { restored: [], failed: ids };
+    }
     ABCM.bulk.applyRestored(summary, result.restored);
     showResult(summary);
     toast(result.failed.length ? t('result.undoFailed', { count: result.failed.length }) : t('result.undone', { count: result.restored.length }));
@@ -446,11 +486,17 @@
     };
   }
 
-  async function runOperation(operation) {
+  async function runOperation(operation, scope = {}) {
     const onProgress = showRunning(t(`running.${operation === 'DELETE' ? 'deleting' : 'archiving'}`));
     let summary;
     try {
-      summary = await ABCM.bulk.run(operation, { onProgress });
+      summary = await ABCM.bulk.run(operation, { onProgress, ...scope });
+      if (operation === 'DELETE' && !summary.stopped && summary.succeeded + summary.unknown.length && ABCM.siteList.supports()) {
+        ui.refs.runTitle.textContent = t('running.checking');
+        ui.refs.runCurrent.textContent = '';
+        ui.refs.stop.disabled = false;
+        await ABCM.bulk.verifyDeleted(summary);
+      }
     } catch (error) {
       summary = { operation, requested: 0, total: 0, succeeded: 0, stopped: false, unknown: [], failures: [{ id: '', title: '', reason: error?.message || 'operation-failed' }] };
     }
@@ -473,6 +519,102 @@
     showResult(summary);
   }
 
+  const backupFormat = () => (ABCM.bulkExport.FORMATS.includes(ABCM.settings.get().exportFormat) ? ABCM.settings.get().exportFormat : 'md');
+
+  /**
+   * Saves the text of the chats first and asks once more before the delete: the page cannot tell whether the
+   * browser really kept the file, only the user can. A chat that was not saved in full is never deleted.
+   */
+  async function saveThenDelete(items) {
+    const onProgress = showRunning(t('running.exporting'));
+    let saved;
+    try {
+      saved = await ABCM.bulkExport.run(items, { format: backupFormat(), options: exportOptions(), onProgress, complete: true });
+    } catch (error) {
+      ABCM.warn('saving before the delete failed', error);
+      saved = { operation: 'EXPORT', requested: items.length, total: items.length, succeeded: 0, stopped: false, unknown: [], failures: [{ id: '', title: '', reason: 'other' }], saved: [] };
+    }
+    if (saved.stopped || !saved.file || !saved.saved.length) {
+      showResult({ ...saved, note: t('result.nothingDeleted') });
+      return;
+    }
+    setView('select');
+    const only = new Set(saved.saved);
+    const ready = ABCM.state.selectedItems().filter((item) => only.has(item.id)); // a chat unticked while the file was made stays
+    if (!ready.length) { toast(t('result.nothingDeleted')); return; }
+    openDeleteSaved(ready, saved);
+  }
+
+  // ── protected chats ──────────────────────────────────────────────────────────────────────
+  async function saveProtected(change, message) {
+    try {
+      await ABCM.protect.save({ site: ABCM.sites.current()?.id, ...change });
+      ABCM.checkboxes.refreshProtected();
+      toast(message());
+    } catch (error) {
+      ABCM.warn('protected chats were not saved', error);
+      toast(t('toast.protectFailed'));
+    }
+  }
+
+  function protectSelected() {
+    const ids = ABCM.state.selectedRecords().map((record) => record.id);
+    const add = ids.filter(ABCM.protect.validId); // a Grok row known only by its title has no id to remember
+    if (!add.length) { if (ids.length) toast(t('toast.protectNoId', { count: ids.length })); return; }
+    saveProtected({ add }, () => [t('toast.protected', { count: add.length }), ids.length > add.length ? t('toast.protectNoId', { count: ids.length - add.length }) : ''].filter(Boolean).join(' '));
+  }
+
+  /** The protected chats of this site; unticking one there removes its protection. Titles are not stored, so only listed chats have one. */
+  function openProtected() {
+    const ids = ABCM.protect.ids();
+    const titles = new Map(ABCM.state.readTitles(ABCM.state.ordered()).map((record) => [record.id, record.title]));
+    const listed = ids.filter((id) => titles.has(id));
+    const remove = new Set();
+    const confirmBtn = h('button', { class: 'btn btn-primary', type: 'button', text: t('protected.save'), disabled: true, on: { click: () => {
+      closeDialog();
+      saveProtected({ remove: [...remove] }, () => t('toast.unprotected', { count: remove.size }));
+    } } });
+    const row = (label, chats) => {
+      const box = h('input', { type: 'checkbox', checked: true, 'aria-label': label, on: { change: () => {
+        chats.forEach((id) => { if (box.checked) remove.delete(id); else remove.add(id); });
+        confirmBtn.disabled = !remove.size;
+      } } });
+      return h('li', {}, h('label', { class: 'chat-pick' }, box, h('span', { text: label })));
+    };
+    const others = ids.filter((id) => !titles.has(id));
+    showDialog({
+      title: h('h2', { text: t('protected.title') }),
+      body: t('protected.body'),
+      danger: false,
+      content: h('ul', { class: 'chat-list', tabindex: '0', 'aria-label': t('protected.title') },
+        listed.map((id) => row(titles.get(id) || t('panel.untitled'), [id])),
+        others.length ? row(t('protected.others', { count: others.length }), others) : null),
+      confirmBtn
+    });
+  }
+
+  // ── select by age ────────────────────────────────────────────────────────────────────────
+  /** Reads when each chat was last active from the site's own list and ticks (or unticks) the ones before that. */
+  async function selectOlder(mode) {
+    const r = ui.refs;
+    if (r.ageSelect.disabled) return;
+    const days = Math.max(1, Math.min(3650, Math.round(Number(r.age.value)) || 90));
+    r.age.value = String(days);
+    r.ageSelect.disabled = r.ageClear.disabled = true;
+    toast(t('toast.readingDates'));
+    try {
+      const { times } = await ABCM.siteList.read({ budgetMs: 60000 });
+      if (!ABCM.app.isActive() || ui.view !== 'select') return; // the user went on with something else
+      const found = ABCM.state.applyOlderThan(times, Date.now() - days * 24 * 60 * 60 * 1000, mode);
+      toast([t('toast.matched', { count: found.matched }), found.undated ? t('toast.undated', { count: found.undated }) : ''].filter(Boolean).join('. '));
+    } catch (error) {
+      ABCM.warn('chat dates were not read', error);
+      toast(t('toast.datesFailed'));
+    } finally {
+      r.ageSelect.disabled = r.ageClear.disabled = false;
+    }
+  }
+
   // ── confirmation dialog ──────────────────────────────────────────────────────────────────
   function closeDialog(restoreFocus = true) {
     if (!ui.dialog) return;
@@ -480,6 +622,55 @@
     const { previous } = ui.dialog;
     ui.dialog = null;
     if (restoreFocus && previous?.isConnected) previous.focus({ preventScroll: true });
+  }
+
+  /** Shows a dialog over the page. The safe choice has focus, never the destructive one. */
+  function showDialog({ title, body, danger, content, confirmBtn }) {
+    title.id = 'abcm-dlg-title';
+    const cancelBtn = h('button', { class: 'btn', type: 'button', text: t('confirm.cancel'), on: { click: () => closeDialog() } });
+    const dialog = h('div', {
+      class: `dialog${danger ? ' is-danger' : ''}`, role: 'alertdialog', 'aria-modal': 'true', 'aria-labelledby': 'abcm-dlg-title', 'aria-describedby': 'abcm-dlg-body'
+    },
+    h('div', { class: 'dialog-main' }, title, h('p', { id: 'abcm-dlg-body', text: body }), content),
+    h('div', { class: 'dialog-actions' }, cancelBtn, confirmBtn));
+    let pressedOnScrim = false;
+    const scrim = h('div', { class: 'scrim', on: {
+      mousedown: (event) => { pressedOnScrim = event.target === scrim; },
+      click: (event) => { if (pressedOnScrim && event.target === scrim) closeDialog(); pressedOnScrim = false; }
+    } }, dialog);
+    ui.dialog = { previous: ui.shadow.activeElement || ui.refs.panel, scrim, dialog };
+    ui.refs.dialogHost.replaceChildren(scrim);
+    cancelBtn.focus({ preventScroll: true });
+  }
+
+  /** "I understand this can't be undone." for a large delete: { ack, row }. */
+  function ackBox(onChange) {
+    const ack = h('input', { type: 'checkbox', id: 'abcm-ack', on: { change: onChange } });
+    return { ack, row: h('label', { class: 'ack', for: 'abcm-ack' }, ack, h('span', { text: t('confirm.ack') })) };
+  }
+
+  /** The question after the file was made: only the chats that are in it can be deleted. */
+  function openDeleteSaved(items, saved) {
+    const count = items.length;
+    const site = ABCM.sites.current();
+    const needsAck = count > ABCM.settings.get().confirmThreshold;
+    const confirmBtn = h('button', { class: 'btn btn-danger', type: 'button', disabled: needsAck, text: t('confirm.deleteAction', { count }) });
+    const { ack, row } = ackBox(() => { confirmBtn.disabled = needsAck && !ack.checked; });
+    confirmBtn.addEventListener('click', () => {
+      closeDialog(false);
+      runOperation('DELETE', { only: new Set(items.map((item) => item.id)), skip: new Map(saved.failures.map((item) => [item.id, 'backup-failed'])) });
+    });
+    showDialog({
+      title: h('h2', { text: t('confirm.deleteTitle', { count }) }),
+      body: t('confirm.deleteBody', { site: site?.name || '' }),
+      danger: true,
+      content: [
+        h('p', { class: 'backup-ready', text: t('confirm.backupReady', { file: saved.file }) }),
+        saved.failures.length ? h('p', { class: 'backup-skipped', text: t('confirm.backupSkipped', { count: saved.failures.length }) }) : null,
+        needsAck ? row : null
+      ],
+      confirmBtn
+    });
   }
 
   function openConfirm(operation) {
@@ -492,17 +683,22 @@
 
     const search = initial.length > 8 ? h('input', { class: 'input', type: 'search', placeholder: t('confirm.search'), 'aria-label': t('confirm.search') }) : null;
     const list = h('ul', { class: 'chat-list', tabindex: '0', 'aria-label': t('confirm.listLabel') });
-    const title = h('h2', { id: 'abcm-dlg-title' });
-    const ack = isDelete ? h('input', { type: 'checkbox', id: 'abcm-ack' }) : null;
-    const ackRow = ack ? h('label', { class: 'ack', for: 'abcm-ack' }, ack, h('span', { text: t('confirm.ack') })) : null;
-    const confirmBtn = h('button', { class: `btn ${isDelete ? 'btn-danger' : 'btn-primary'}`, type: 'button' });
+    const title = h('h2');
+    const { ack, row: ackRow } = isDelete ? ackBox(() => refresh()) : {};
+    const confirmBtn = h('button', { type: 'button' });
+    const backup = isDelete && ABCM.reader.canReadMany() ? h('input', { type: 'checkbox', checked: ui.backup, 'aria-describedby': 'abcm-backup-hint', on: { change: () => { ui.backup = backup.checked; refresh(); } } }) : null;
+    const backupRow = backup ? h('div', { class: 'backup' },
+      h('label', {}, backup, h('span', { text: t('confirm.backup', { format: t(`export.${backupFormat()}`) }) })),
+      h('p', { id: 'abcm-backup-hint', text: t('confirm.backupHint') })) : null;
 
     // Title, button and the extra confirmation follow the number of chats still ticked.
     const refresh = () => {
       const count = keep.size;
-      const needsAck = isDelete && count > threshold;
+      const saveFirst = !!backup?.checked;
+      const needsAck = isDelete && !saveFirst && count > threshold; // with a file first, the question after it asks
       title.textContent = isDelete ? t('confirm.deleteTitle', { count }) : t('confirm.archiveTitle', { count });
-      confirmBtn.textContent = isDelete ? t('confirm.deleteAction', { count }) : t('confirm.archiveAction', { count });
+      confirmBtn.className = `btn ${isDelete && !saveFirst ? 'btn-danger' : 'btn-primary'}`;
+      confirmBtn.textContent = saveFirst ? t('confirm.backupAction') : isDelete ? t('confirm.deleteAction', { count }) : t('confirm.archiveAction', { count });
       if (ackRow) ackRow.hidden = !needsAck;
       confirmBtn.disabled = count === 0 || (needsAck && !ack.checked);
     };
@@ -517,34 +713,18 @@
     };
     paint();
     search?.addEventListener('input', () => paint(search.value));
-    ack?.addEventListener('change', refresh);
     confirmBtn.addEventListener('click', () => {
       // Chats unticked here leave the selection, so the run touches only what the user still sees ticked.
       initial.forEach((item) => { if (!keep.has(item.id)) ABCM.state.setSelected(item.id, false); });
       closeDialog(false);
-      runOperation(operation);
+      if (backup?.checked) saveThenDelete(initial.filter((item) => keep.has(item.id)));
+      else runOperation(operation);
     });
-    const cancelBtn = h('button', { class: 'btn', type: 'button', text: t('confirm.cancel'), on: { click: () => closeDialog() } });
-
-    const dialog = h('div', {
-      class: `dialog${isDelete ? ' is-danger' : ''}`, role: 'alertdialog', 'aria-modal': 'true', 'aria-labelledby': 'abcm-dlg-title', 'aria-describedby': 'abcm-dlg-body'
-    },
-    h('div', { class: 'dialog-main' },
-      title,
-      h('p', { id: 'abcm-dlg-body', text: isDelete ? t('confirm.deleteBody', { site: site?.name || '' }) : t('confirm.archiveBody', { site: site?.name || '' }) }),
-      search, list,
-      ackRow),
-    h('div', { class: 'dialog-actions' }, cancelBtn, confirmBtn));
     refresh();
-
-    let pressedOnScrim = false;
-    const scrim = h('div', { class: 'scrim', on: {
-      mousedown: (event) => { pressedOnScrim = event.target === scrim; },
-      click: (event) => { if (pressedOnScrim && event.target === scrim) closeDialog(); pressedOnScrim = false; }
-    } }, dialog);
-    ui.dialog = { previous: ui.shadow.activeElement || ui.refs.panel, scrim, dialog };
-    ui.refs.dialogHost.replaceChildren(scrim);
-    cancelBtn.focus({ preventScroll: true }); // the safe choice has focus, never the destructive one
+    showDialog({
+      title, danger: isDelete, content: [search, list, backupRow, ackRow], confirmBtn,
+      body: isDelete ? t('confirm.deleteBody', { site: site?.name || '' }) : t('confirm.archiveBody', { site: site?.name || '' })
+    });
   }
 
   function onKeydown(event) {
@@ -579,7 +759,7 @@
     }) }, icon('sliders'));
     r.collapseBtn = h('button', { class: 'btn btn-quiet btn-icon', type: 'button', 'aria-expanded': 'true', 'aria-label': t('panel.collapse'), title: t('panel.collapse'), on: act(() => setCollapsed(!ui.collapsed)) }, icon('minus'));
     r.closeBtn = h('button', { class: 'btn btn-quiet btn-icon', type: 'button', 'aria-label': t('panel.close'), title: t('panel.close'), on: act(() => ABCM.app.stop()) }, icon('x'));
-    r.head = h('div', { class: 'head' },
+    r.head = h('div', { class: 'head', title: t('panel.dragHint') },
       ABCM.icons.logo('logo'),
       h('div', { class: 'head-text' }, h('div', { class: 'head-title', text: t('panel.title') }), r.siteName),
       r.headCount, r.settingsBtn, r.collapseBtn, r.closeBtn);
@@ -634,6 +814,13 @@
       if (result && !r.panel.hidden) toast(loadedMessage(result));
       render();
     }) }, icon('chevronsDown'), r.loadAllLabel);
+    r.protect = h('button', { class: 'btn btn-quiet btn-sm', type: 'button', title: t('protected.body'), on: act(protectSelected) }, icon('lock'), h('span', { text: t('panel.protect') }));
+    r.protectedLabel = h('span');
+    r.protectedList = h('button', { class: 'btn btn-quiet btn-sm', type: 'button', hidden: true, on: act(openProtected) }, r.protectedLabel);
+    r.age = h('input', { class: 'input', type: 'number', min: '1', max: '3650', value: '90', 'aria-label': t('panel.olderThan') });
+    r.ageSelect = h('button', { class: 'btn', type: 'button', text: t('panel.select'), on: act(() => selectOlder('select')) });
+    r.ageClear = h('button', { class: 'btn btn-quiet', type: 'button', text: t('panel.unselect'), on: act(() => selectOlder('clear')) });
+    r.rowAge = h('div', { class: 'more-row with-label' }, h('span', { class: 'more-label', text: t('panel.olderThan') }), r.age, r.ageSelect, r.ageClear);
     r.empty = h('div', { class: 'empty', role: 'status', text: t('panel.empty') });
     r.hint = h('p', { class: 'hint', text: t('panel.hint') });
     const formatSelect = () => {
@@ -664,10 +851,12 @@
       r.countSub,
       h('div', { class: 'quick' }, r.selectAll, r.clear, r.invert),
       h('div', { class: 'load-row' }, r.loadAll),
+      h('div', { class: 'protect-row' }, r.protect, r.protectedList),
       h('details', { class: 'more-ways' },
         h('summary', {}, h('span', { text: t('panel.moreWays') }), icon('chevronDown')),
         h('div', { class: 'more-row' }, r.filter, h('button', { class: 'btn', type: 'button', text: t('panel.select'), on: act(byTitle('select')) }), h('button', { class: 'btn btn-quiet', type: 'button', text: t('panel.unselect'), on: act(byTitle('clear')) })),
-        h('div', { class: 'more-row with-label' }, h('span', { class: 'more-label', text: t('panel.oldest') }), r.oldest, h('button', { class: 'btn', type: 'button', text: t('panel.select'), on: act(byAge('select')) }), h('button', { class: 'btn btn-quiet', type: 'button', text: t('panel.unselect'), on: act(byAge('clear')) }))),
+        h('div', { class: 'more-row with-label' }, h('span', { class: 'more-label', text: t('panel.oldest') }), r.oldest, h('button', { class: 'btn', type: 'button', text: t('panel.select'), on: act(byAge('select')) }), h('button', { class: 'btn btn-quiet', type: 'button', text: t('panel.unselect'), on: act(byAge('clear')) })),
+        r.rowAge),
       r.empty, r.hint);
 
     // running view
@@ -736,7 +925,7 @@
       try { await g.navigator.clipboard.writeText(text); toast(t('result.copied')); } catch (_) { toast(t('result.copyFailed')); }
     }) }, icon('copy'), h('span', { text: t('result.copy') }));
     r.done = h('button', { class: 'btn btn-primary', type: 'button', text: t('result.done'), on: act(() => { setView('select'); r.selectAll.focus({ preventScroll: true }); }) });
-    r['footer-result'] = h('div', { class: 'footer', hidden: true }, r.copyReport, r.retry, r.done);
+    r['footer-result'] = h('div', { class: 'footer footer-result', hidden: true }, r.copyReport, r.retry, r.done);
 
     r.pickBack = h('button', { class: 'btn', type: 'button', on: act(() => { setView('select'); r.convo.querySelector('select')?.focus({ preventScroll: true }); }) }, icon('arrowLeft', 'flip'), h('span', { text: t('export.pickBack') }));
     r.pickExport = h('button', { class: 'btn btn-primary', type: 'button', text: t('export.action'), on: act(() => exportPicked(r.pickFormat.value)) });
@@ -803,8 +992,9 @@
     // Keep typing inside the panel from reaching the site's own keyboard shortcuts.
     ['keydown', 'keyup', 'keypress'].forEach((type) => ui.host.addEventListener(type, (event) => event.stopPropagation()));
     g.document.documentElement.appendChild(ui.host);
+    // A real drag is kept at least 8px from the edges, so 0,0 can only come from a hidden panel.
     const pos = ABCM.settings.get().panelPosition;
-    if (pos) placeAt(pos.x, pos.y);
+    if (pos && (pos.x || pos.y)) placeAt(pos.x, pos.y);
     g.addEventListener('resize', clampToViewport);
     ui.systemTheme = g.matchMedia?.('(prefers-color-scheme: dark)');
     ui.systemTheme?.addEventListener?.('change', applyAppearance);

@@ -13,6 +13,8 @@
     // Request pacing for the API ("fast") path.
     api: {
       timeoutMs: 10000,
+      readTimeoutMs: 60000,     // for the text of a conversation, which can be long
+      stopGraceMs: 2000,        // how long a reply may still take after Stop
       throttleMs: 250,          // minimum gap between request starts, shared by all workers
       concurrency: 3,           // parallel workers in the API phase (the page-UI phase is always serial)
       rateLimitBackoffMs: 2000, // base cooldown after a 429 without a Retry-After; doubles with every repeat
@@ -21,6 +23,7 @@
       rateLimitRetries: 3,      // retries of one chat after 429 before it is reported as rate limited
       chatgpt: {
         conversation: '/backend-api/conversation/',
+        list: '/backend-api/conversations',
         session: '/api/auth/session',
         // Bodies the ChatGPT backend expects for "delete" (hide) and "archive".
         deleteBody: { is_visible: false },
@@ -31,14 +34,19 @@
       grok: { conversations: '/rest/app-chat/conversations/soft', chat: '/rest/app-chat/conversations' },
       // Gemini has one endpoint for all calls; the call is named by an id. GzXR5e is DeleteConversation (read from the site's own script, 2026-11-03).
       // DeepSeek: same-origin REST with the user's own token (page storage key userToken). delete takes a list of ids.
-      deepseek: { history: '/api/v0/chat/history_messages', remove: '/api/v0/chat_session/delete' },
+      deepseek: { list: '/api/v0/chat_session/fetch_page', history: '/api/v0/chat/history_messages', remove: '/api/v0/chat_session/delete' },
       // Perplexity: same-origin REST. A thread is found by its slug in the list, then deleted by its entry id and write token.
       perplexity: { list: '/rest/thread/list_ask_threads', thread: '/rest/thread/', remove: '/rest/thread/delete_thread_by_entry_uuid', query: 'version=2.18&source=default' },
-      gemini: { batchexecute: '/_/BardChatUi/data/batchexecute', deleteRpc: 'GzXR5e', readRpc: 'hNvQHb', readPageSize: 50, readMaxPages: 200, page: '/app' }
+      gemini: { batchexecute: '/_/BardChatUi/data/batchexecute', deleteRpc: 'GzXR5e', listRpc: 'MaZiqc', readRpc: 'hNvQHb', readPageSize: 50, readMaxPages: 200, page: '/app' }
     },
 
+    // After a delete: wait for the site to update its list, read it, and read it once more if a deleted chat is still there.
+    verify: { waitMs: 1200, againMs: 2500, budgetMs: 20000 },
+
     delays: { short: 100, medium: 200, long: 300, extended: 500 },
-    timeouts: { elementWait: 2000, elementWaitShort: 1000, rowGone: 3000 },
+    // rowGone: how long a row may take to leave the list when it is not known whether the click did anything.
+    // rowGoneAfterAction: the same once the action was sent; a busy browser can need much longer than 3 s.
+    timeouts: { elementWait: 2000, elementWaitShort: 1000, rowGone: 3000, rowGoneAfterAction: 15000 },
 
     selectors: {
       menuButton: 'button[aria-haspopup="menu"], [role="button"][aria-haspopup="menu"], button[aria-label*="options" i], button[aria-label*="more" i]',

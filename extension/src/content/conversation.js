@@ -266,9 +266,10 @@
       if (chain.length > 1) ordered = chain.reverse();
     }
     const messages = [];
+    let gaps = 0; // messages the site listed but did not return
     for (const node of ordered) {
       const r = byId.get(node.responseId);
-      if (!r) continue;
+      if (!r) { gaps += 1; continue; }
       const role = (r.sender || node.sender) === 'human' ? 'user' : 'assistant';
       const parts = [];
       if (r.thinkingTrace && typeof r.thinkingTrace === 'string' && r.thinkingTrace.trim()) parts.push({ kind: 'thinking', text: r.thinkingTrace.trim() });
@@ -288,6 +289,7 @@
       url,
       model: messages.map((m) => m.model).filter(Boolean).pop() || '',
       createdAt: messages[0]?.time || '',
+      gaps,
       messages
     };
   }
